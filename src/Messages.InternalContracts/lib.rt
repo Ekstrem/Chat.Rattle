@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{CommandRequest, Guid, Request};
+use std::collections::BTreeMap;
+
+pub enum Action {
+    Send { product: String, role: String, to: String, text: String, attachments: Vec<Guid>,
+        reply_to: Option<Guid>, extended_fields: BTreeMap<String, String> },
+    Attach { id: Guid, role: String, attachment: Guid },
+    Read { id: Guid, addressee: String },
+}
+
+impl Action {
+    pub fn target(&self) -> Option<Guid> {
+        match self { Self::Send { .. } => None, Self::Attach { id, .. } | Self::Read { id, .. } => Some(*id) }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self { Self::Send { .. } => "SendMessage", Self::Attach { .. } => "AddAttachment", Self::Read { .. } => "ReadMessage" }
+    }
+}
+
+pub struct Change {
+    pub token: Guid,
+    pub subject: String,
+    pub action: Action,
+}
+
+pub enum Reply { Accepted(Guid, Vec<String>), Rejected(Vec<String>), Missing(Guid) }
+
+impl Request for Change { type Response = Reply; }
+impl CommandRequest for Change {}

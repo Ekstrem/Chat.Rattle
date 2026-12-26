@@ -1,0 +1,180 @@
+//! Chat v1 VO payloads. The SeedWorks serializer owns the envelope and type registry.
+use super::{MessageValue, ReadReceipt};
+use dtf_seedworks::Guid;
+use dtf_serialization::{Codec, Error, Format, Payload, Registry, Serializer, guid, json::Json};
+use std::collections::BTreeMap;
+
+pub struct MessageCodec;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MessageKind { Root, Text, To, Attachments, Reply, ExtendedFields, ReadReceipts }
+
+pub fn serializer() -> Serializer<MessageCodec> {
+    let mut registry = Registry::new();
+    for (alias, kind) in [
+        ("MessageRoot", MessageKind::Root),
+        ("MessageText", MessageKind::Text),
+        ("MessageAddressee", MessageKind::To),
+        ("MessageAttachments", MessageKind::Attachments),
+        ("MessageReply", MessageKind::Reply),
+        ("MessageExtendedFields", MessageKind::ExtendedFields),
+        ("MessageReceipts", MessageKind::ReadReceipts),
+    ] {
+        registry.register(alias, kind).expect("unique Chat v1 aliases");
+    }
+    Serializer::create_default(MessageCodec, registry)
+}
+
+type Fields = BTreeMap<String, Json>;
+
+fn object<const N: usize>(pairs: [(&str, Json); N]) -> Json {
+    Json::Object(pairs.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
+}
+
+fn fields(value: Json) -> Result<Fields, Error> {
+    match value {
+        Json::Object(map) => Ok(map),
+        _ => Err(Error::Payload),
+    }
+}
+
+fn take(map: &mut Fields, name: &str) -> Result<Json, Error> {
+    map.remove(name).ok_or(Error::Payload)
+}
+
+fn string(value: Json) -> Result<String, Error> {
+    match value {
+        Json::String(s) => Ok(s),
+        _ => Err(Error::Payload),
+    }
+}
+
+fn integer(value: Json) -> Result<i64, Error> {
+    match value {
+        Json::Number(s) => s.parse().map_err(|_| Error::Payload),
+        _ => Err(Error::Payload),
+    }
+}
+
+fn identifier(value: Json) -> Result<Guid, Error> {
+    guid::parse(&string(value)?).ok_or(Error::Payload)
+}
+
+fn array<T>(value: Json, decode: fn(Json) -> Result<T, Error>) -> Result<Vec<T>, Error> {
+    match value {
+        Json::Array(values) => values.into_iter().map(decode).collect(),
+        _ => Err(Error::Payload),
+    }
+}
+
+fn recipient(value: Json) -> Result<(String, String), Error> {
+    let mut row = fields(value)?;
+    Ok((string(take(&mut row, "product")?)?, string(take(&mut row, "role")?)?))
+}
+
+fn receipt(value: Json) -> Result<ReadReceipt, Error> {
+    let mut row = fields(value)?;
+    let addressee = row.remove("addressee").map(string).transpose()?.unwrap_or_default();
+    let (product, role) = match (row.remove("product"), row.remove("role")) {
+        (Some(product), Some(role)) => (string(product)?, string(role)?),
+        (None, None) if !addressee.trim().is_empty() => (String::new(), String::new()),
+        _ => return Err(Error::Payload),
+    };
+    Ok(ReadReceipt { product, role, moment: integer(take(&mut row, "moment")?)?, addressee })
+}
+
+impl Codec for MessageCodec {
+    type Kind = MessageKind;
+    type Value = MessageValue;
+
+    fn kind(&self, value: &MessageValue) -> MessageKind {
+        match value {
+            MessageValue::Root { .. } => MessageKind::Root,
+            MessageValue::Text(_) => MessageKind::Text,
+            MessageValue::To { .. } => MessageKind::To,
+            MessageValue::Attachments(_) => MessageKind::Attachments,
+            MessageValue::Reply(_) => MessageKind::Reply,
+            MessageValue::ExtendedFields(_) => MessageKind::ExtendedFields,
+            MessageValue::ReadReceipts(_) => MessageKind::ReadReceipts,
+        }
+    }
+
+    fn encode(&self, value: &MessageValue, format: Format) -> Result<Payload, Error> {
+        if format != Format::JsonEnvelope { return Err(Error::Payload); }
+        let payload = match value {
+            MessageValue::Root { product, role, timestamp } => object([
+                ("product", Json::String(product.clone())),
+                ("role", Json::String(role.clone())),
+                ("timestamp", Json::Number(timestamp.to_string())),
+            ]),
+            MessageValue::Text(text) => object([("value", Json::String(text.clone()))]),
+            MessageValue::To { items, to } => {
+                let addresses = items.iter().map(|(product, role)| object([
+                    ("product", Json::String(product.clone())),
+                    ("role", Json::String(role.clone())),
+                ])).collect();
+                object([
+                    ("items", Json::Array(addresses)),
+                    ("to", Json::Array(to.iter().cloned().map(Json::String).collect())),
+                ])
+            }
+            MessageValue::Attachments(ids) => {
+                let items = ids.iter().map(|id| Json::String(guid::format(*id))).collect();
+                object([("items", Json::Array(items))])
+            }
+            MessageValue::Reply(to) => object([("to", match to {
+                Some(id) => Json::String(guid::format(*id)),
+                None => Json::Null,
+            })]),
+            MessageValue::ExtendedFields(map) => {
+                let items = map.iter().map(|(k, v)| (k.clone(), Json::String(v.clone()))).collect();
+                object([("items", Json::Object(items))])
+            }
+            MessageValue::ReadReceipts(receipts) => {
+                let items = receipts.iter().map(|r| object([
+                    ("product", Json::String(r.product.clone())),
+                    ("role", Json::String(r.role.clone())),
+                    ("moment", Json::Number(r.moment.to_string())),
+                    ("addressee", Json::String(r.addressee.clone())),
+                ])).collect();
+                object([("items", Json::Array(items))])
+            }
+        };
+        Ok(Payload::Json(payload))
+    }
+
+    fn decode(&self, kind: MessageKind, payload: Payload) -> Result<MessageValue, Error> {
+        let mut row = match payload {
+            Payload::Json(data) => fields(data)?,
+            _ => return Err(Error::Payload),
+        };
+        let value = match kind {
+            MessageKind::Root => MessageValue::Root {
+                product: string(take(&mut row, "product")?)?,
+                role: string(take(&mut row, "role")?)?,
+                timestamp: integer(take(&mut row, "timestamp")?)?,
+            },
+            MessageKind::Text => MessageValue::Text(string(take(&mut row, "value")?)?),
+            MessageKind::To => {
+                if !row.contains_key("items") && !row.contains_key("to") { return Err(Error::Payload); }
+                let items = row.remove("items").map(|v| array(v, recipient)).transpose()?.unwrap_or_default();
+                let to = row.remove("to").map(|v| array(v, string)).transpose()?.unwrap_or_default();
+                MessageValue::To { items, to }
+            }
+            MessageKind::Attachments => MessageValue::Attachments(array(take(&mut row, "items")?, identifier)?),
+            MessageKind::Reply => MessageValue::Reply(match take(&mut row, "to")? {
+                Json::Null => None,
+                id => Some(identifier(id)?),
+            }),
+            MessageKind::ExtendedFields => {
+                let mut items = BTreeMap::new();
+                for (key, value) in fields(take(&mut row, "items")?)? {
+                    items.insert(key, string(value)?);
+                }
+                MessageValue::ExtendedFields(items)
+            }
+            MessageKind::ReadReceipts => MessageValue::ReadReceipts(array(take(&mut row, "items")?, receipt)?),
+        };
+        Ok(value)
+    }
+}

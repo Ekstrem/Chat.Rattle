@@ -1,0 +1,54 @@
+use dtf_eventbus::{CommandQueue, DeliveryError, Projection};
+use dtf_seedworks::{Cancellation, ModelRepository};
+use dtf_testing::{FixtureError, Journal};
+use messages_domain::MessageValue;
+use messages_domain_services::submit;
+use messages_internal_contracts::{Action, Change};
+use std::sync::{Arc, Mutex};
+
+fn send(token: u8, text: &str) -> Change {
+    Change { token: [token;16], subject: "@BE".into(), action: Action::Send {
+        product: "Alpha".into(), role: "@BE".into(), to: "@QA@Beta".into(), text: text.into(),
+        attachments: Vec::new(), reply_to: None, extended_fields: Default::default(),
+    } }
+}
+
+#[test]
+fn refusal_then_send_and_late_clock_attachment_replay_on_one_stream() {
+    let ct = Cancellation::new();
+    let log = Arc::new(Mutex::new(Journal::<MessageValue>::new()));
+    let writer = log.clone();
+    let queue = CommandQueue::start(4, move |event| writer.lock().unwrap().append(event),
+        |_| Ok(()), |_, _| panic!("projection")).unwrap();
+    let mut seen = 0;
+    let mut observe = |_: &dtf_seedworks::AggregateResult<MessageValue>| { seen += 1; };
+    let id = [1;16];
+    for (change, base, expected) in [
+        (send(1, "  "), 0, Projection::NotPublished),
+        (send(2, "hello"), 0, Projection::Queued),
+        (Change { token: [3;16], subject: "@BE".into(), action: Action::Attach {
+            id, role: "@BE".into(), attachment: [7;16] } }, 100, Projection::Queued),
+    ] {
+        let pending = submit(&queue, &mut *log.lock().unwrap(), &mut observe, id, base, 100, change, &ct).unwrap();
+        assert_eq!(pending.wait().unwrap().projection, expected);
+    }
+    queue.shutdown();
+    assert_eq!(seen, 3);
+    let mut stored = log.lock().unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.by_correlation([1;16], &ct).unwrap().is_none());
+    let state = stored.by_correlation([3;16], &ct).unwrap().unwrap();
+    assert_eq!(state.key().version, 101);
+    assert_eq!(state.values()["Text"], Some(MessageValue::Text("hello".into())));
+    assert_eq!(state.values()["Attachments"], Some(MessageValue::Attachments(vec![[7;16]])));
+}
+
+#[test]
+fn durable_failure_is_not_projected_or_reported_as_success() {
+    let queue = CommandQueue::start(2, |_| Err(FixtureError::VersionConflict),
+        |_| panic!("failed write was projected"), |_, _| panic!("projection")).unwrap();
+    let mut source = Journal::new();
+    let pending = submit(&queue, &mut source, &mut |_| (), [9;16], 0, 100, send(1,"hello"), &Cancellation::new()).unwrap();
+    assert!(matches!(pending.wait(), Err(DeliveryError::Durable(FixtureError::VersionConflict))));
+    queue.shutdown();
+}

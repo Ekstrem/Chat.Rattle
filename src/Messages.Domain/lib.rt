@@ -1,0 +1,234 @@
+#![dialect(Rust)]
+
+//! Message aggregate. The provider assigns the stream ID and supplies Unix milliseconds.
+use dtf_seedworks::{
+    AggregateOperation, AggregateResult, BoundedContext, Check, Command, Context, ContextValue,
+    Guid, Model, ValueObject, Values,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod codec;
+mod validation;
+
+pub use codec::{MessageCodec, MessageKind, serializer};
+pub use validation::{invalid_encoding, recipients};
+
+pub trait IMessages: BoundedContext {}
+pub enum Chat {}
+impl IMessages for Chat {}
+
+impl BoundedContext for Chat {
+    fn description() -> Context {
+        Context { name: "Chat", microservice_version: 1 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Send {
+    pub product: String,
+    pub role: String,
+    pub to: String,
+    pub text: String,
+    pub attachments: Vec<Guid>,
+    pub reply_to: Option<Guid>,
+    pub extended_fields: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadReceipt {
+    pub product: String,
+    pub role: String,
+    pub moment: i64,
+    pub addressee: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageValue {
+    Root { product: String, role: String, timestamp: i64 },
+    Text(String),
+    /// Ordered (product, role) pairs. `to` and ReadReceipt.addressee are legacy wire fields.
+    To { items: Vec<(String, String)>, to: Vec<String> },
+    Attachments(Vec<Guid>),
+    Reply(Option<Guid>),
+    ExtendedFields(BTreeMap<String, String>),
+    ReadReceipts(Vec<ReadReceipt>),
+}
+
+impl ValueObject for MessageValue {
+    fn context() -> Context { Chat::description() }
+}
+
+impl ContextValue<Chat> for MessageValue {}
+
+/// Apply to the cumulative VO map, not an isolated delta: old addresses lack Root.product.
+pub fn normalize_legacy(values: &mut Values<MessageValue>) -> Result<(), String> {
+    let sender = match values.get("Root") {
+        Some(Some(MessageValue::Root { product, .. })) => product.clone(),
+        _ => String::new(),
+    };
+    if let Some(Some(MessageValue::To { items, to })) = values.get_mut("To") {
+        if items.is_empty() && !to.is_empty() {
+            *items = recipients(&to.join(" + "), &sender)?;
+            to.clear();
+        }
+    }
+    if let Some(Some(MessageValue::ReadReceipts(items))) = values.get_mut("ReadReceipts") {
+        for r in items {
+            if r.product.trim().is_empty() && !r.addressee.trim().is_empty() {
+                if sender.trim().is_empty() { return Err("message: отсутствует product отправителя".into()); }
+                r.product = sender.clone();
+                r.role = std::mem::take(&mut r.addressee);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn value<'a>(model: &'a Model<MessageValue>, key: &str) -> Option<&'a MessageValue> {
+    model.values().get(key)?.as_ref()
+}
+
+fn exists(model: &Model<MessageValue>) -> bool {
+    matches!(value(model, "Text"), Some(MessageValue::Text(text)) if !text.is_empty())
+}
+
+fn existing(old: &Model<MessageValue>, _: &Model<MessageValue>) -> Check {
+    if exists(old) { Check::Pass } else { Check::Block("message: сообщение не найдено".into()) }
+}
+
+fn author(_: &Model<MessageValue>, next: &Model<MessageValue>) -> Check {
+    match value(next, "Root") {
+        Some(MessageValue::Root { product, role, .. }) if validation::label(product) && validation::label(role) => Check::Pass,
+        _ => Check::Block("product/role: нужны непустые имена до 64 символов без управляющих символов".into()),
+    }
+}
+
+// VO construction failed: never put rejected text (in particular a secret) in the delta.
+fn reject(old: &Model<MessageValue>, reason: &str) -> AggregateResult<MessageValue> {
+    AggregateOperation::commit(old, old)
+        .validate_command(&|_, _| Check::Block(reason.to_owned()))
+        .without_state_assertions()
+}
+
+fn candidate(old: &Model<MessageValue>, cmd: &Command) -> Model<MessageValue> {
+    let mut command = cmd.clone();
+    if command.version > 0 && command.version <= old.command().version {
+        command.version = old.command().version.saturating_add(1);
+    }
+    old.candidate(command)
+}
+
+fn version_requested(requested: i64, old: &Model<MessageValue>, next: &Model<MessageValue>) -> Check {
+    let version = next.command().version;
+    if requested <= 0 {
+        Check::Block("version: требуется положительная метка времени".into())
+    } else if version <= old.command().version {
+        Check::Block("version: достигнут максимум DTF Version, previous+1 невозможен".into())
+    } else if version != requested {
+        Check::Warn(format!(
+            "version: входная метка {requested} не монотонна; использована {version} (previous+1)"
+        ))
+    } else {
+        Check::Pass
+    }
+}
+
+pub fn send_message(
+    old: &Model<MessageValue>, cmd: &Command, input: &Send,
+) -> AggregateResult<MessageValue> {
+    if let Err(reason) = validation::message_text(&input.text) {
+        return reject(old, reason);
+    }
+    if input.extended_fields.iter().any(|(key, value)| key.contains('\0') || value.contains('\0')) {
+        return reject(old, "extendedFields: недопустимый символ U+0000");
+    }
+    let items = match recipients(&input.to, &input.product) {
+        Ok(items) => items,
+        Err(reason) => return reject(old, &reason),
+    };
+    let mut seen = BTreeSet::new();
+    let ids = input.attachments.iter().copied().filter(|id| seen.insert(*id)).collect();
+    let next = candidate(old, cmd);
+    let root = MessageValue::Root {
+        product: input.product.clone(), role: input.role.clone(), timestamp: next.command().version,
+    };
+    let next = next
+        .with("Root", Some(root))
+        .with("Text", Some(MessageValue::Text(input.text.clone())))
+        .with("To", Some(MessageValue::To { items, to: Vec::new() }))
+        .with("Attachments", Some(MessageValue::Attachments(ids)))
+        .with("Reply", Some(MessageValue::Reply(input.reply_to)))
+        .with("ExtendedFields", Some(MessageValue::ExtendedFields(input.extended_fields.clone())))
+        .with("ReadReceipts", Some(MessageValue::ReadReceipts(Vec::new())));
+
+    AggregateOperation::commit(old, &next)
+        .validate_command(&author)
+        .validate_command(&|before, _| {
+            if exists(before) { Check::Block("message: сообщение уже создано".into()) } else { Check::Pass }
+        })
+        .validate_command(&|before, after| version_requested(cmd.version, before, after))
+        .without_state_assertions()
+}
+
+pub fn add_attachment(
+    old: &Model<MessageValue>, cmd: &Command, attachment_id: Guid,
+) -> AggregateResult<MessageValue> {
+    let mut items = match value(old, "Attachments") {
+        Some(MessageValue::Attachments(ids)) => ids.clone(),
+        None => Vec::new(),
+        _ => return reject(old, "attachments: некорректное состояние сообщения"),
+    };
+    if !items.contains(&attachment_id) { items.push(attachment_id); }
+    let next = candidate(old, cmd).with("Attachments", Some(MessageValue::Attachments(items)));
+    AggregateOperation::commit(old, &next)
+        .validate_command(&existing)
+        .validate_command(&|_, _| {
+            if attachment_id == [0; 16] {
+                Check::Block("attachmentId: идентификатор вложения обязателен".into())
+            } else {
+                Check::Pass
+            }
+        })
+        .validate_command(&|before, after| version_requested(cmd.version, before, after))
+        .without_state_assertions()
+}
+
+pub fn read_message(
+    old: &Model<MessageValue>, cmd: &Command, addressee: &str,
+) -> AggregateResult<MessageValue> {
+    let sender = match value(old, "Root") {
+        Some(MessageValue::Root { product, .. }) => product,
+        _ => return reject(old, "message: сообщение не найдено"),
+    };
+    let readers = match recipients(addressee, sender) {
+        Ok(items) => items,
+        Err(reason) => return reject(old, &reason),
+    };
+    let (product, role) = match readers.as_slice() {
+        [(product, role)] if role != "ALL" => (product, role),
+        _ => return reject(old, "addressee: требуется один конкретный адресат @role[@product]"),
+    };
+    let mut receipts = match value(old, "ReadReceipts") {
+        Some(MessageValue::ReadReceipts(items)) => items.clone(),
+        None => Vec::new(),
+        _ => return reject(old, "readReceipts: некорректное состояние сообщения"),
+    };
+    receipts.retain(|receipt| {
+        let (p, r) = if receipt.product.trim().is_empty() && !receipt.addressee.trim().is_empty() {
+            (sender, &receipt.addressee)
+        } else {
+            (&receipt.product, &receipt.role)
+        };
+        !p.eq_ignore_ascii_case(product) || !r.eq_ignore_ascii_case(role)
+    });
+    let next = candidate(old, cmd);
+    receipts.push(ReadReceipt {
+        product: product.clone(), role: role.clone(), moment: next.command().version,
+        addressee: String::new(),
+    });
+    let next = next.with("ReadReceipts", Some(MessageValue::ReadReceipts(receipts)));
+    AggregateOperation::commit(old, &next)
+        .validate_command(&existing)
+        .validate_command(&|before, after| version_requested(cmd.version, before, after))
+        .without_state_assertions()
+}

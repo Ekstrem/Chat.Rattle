@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "messages_domain_services",
+    root = "lib.rt",
+    srcs = ["lib.rt"],
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//eventbus:dtf_eventbus",
+        "//src/Messages.Domain:messages_domain", "//src/Messages.InternalContracts:messages_internal_contracts",
+    ],
+    visibility = ["//src:__subpackages__"],
+)

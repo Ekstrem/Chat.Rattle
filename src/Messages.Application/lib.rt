@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+
+use dtf_eventbus::{CommandQueue, DeliveryError, Projection};
+use dtf_seedworks::{Cancellation, Guid, ModelRepository, Outcome, StoreError, handle_command};
+use messages_domain::MessageValue;
+use messages_domain_services::submit;
+use messages_internal_contracts::{Change, Reply};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub trait Backend: Clone + Send + Sync + 'static {
+    type Error: Send + 'static;
+    type Events: ModelRepository<MessageValue, Self::Error>;
+    fn open(&self) -> Result<Self::Events, Self::Error>;
+    fn next_id(&self) -> Result<Guid, Self::Error>;
+}
+
+pub struct Commands<B: Backend> {
+    backend: B,
+    queue: CommandQueue<MessageValue, B::Error>,
+    pub decisions: AtomicUsize,
+    pub recovery_required: std::sync::Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+pub enum Failure { Busy, Storage, Clock, Conflict }
+
+impl<B: Backend> Commands<B> {
+    pub fn new(backend: B, queue: CommandQueue<MessageValue, B::Error>, recovery: std::sync::Arc<AtomicUsize>) -> Self {
+        Self { backend, queue, decisions: AtomicUsize::new(0), recovery_required: recovery }
+    }
+
+    pub fn execute(&self, request: Change) -> Result<Reply, Failure> {
+        handle_command(request, |command| self.handle(command))
+    }
+
+    fn handle(&self, change: Change) -> Result<Reply, Failure> {
+        let ct = Cancellation::new();
+        let token = change.token;
+        let target = change.action.target();
+        let name = change.action.name();
+        let subject = change.subject.clone();
+        let replay = |repo: &mut B::Events| -> Result<Option<Reply>, Failure> {
+            let hit = repo.by_correlation(token, &ct).map_err(|_| Failure::Storage)?;
+            let Some(state) = hit else { return Ok(None); };
+            if state.command().name != name || state.command().subject != subject ||
+                target.is_some_and(|id| id != state.key().id) { return Err(Failure::Conflict); }
+            Ok(Some(Reply::Accepted(state.key().id, Vec::new())))
+        };
+        let mut repo = self.backend.open().map_err(|_| Failure::Storage)?;
+        if let Some(reply) = replay(&mut repo)? { return Ok(reply); }
+        let (id, base) = if let Some(id) = target {
+            let state = repo.through(id, i64::MAX, &ct).map_err(|_| Failure::Storage)?;
+            let Some(previous) = state else { return Ok(Reply::Missing(id)); };
+            (id, previous.key().version)
+        } else { (self.backend.next_id().map_err(|_| Failure::Storage)?, 0) };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Failure::Clock)?.as_millis();
+        let now = i64::try_from(now).map_err(|_| Failure::Clock)?;
+        let admission = submit(&self.queue, &mut repo, &mut |_| { self.decisions.fetch_add(1, Ordering::Relaxed); },
+            id, base, now, change, &ct);
+        drop(repo);
+        // The socket has its own worker. Do not retain a database session or
+        // lock while waiting for the durable write; projection has its own queue.
+        let receipt = match admission.and_then(|pending| pending.wait()) {
+            Ok(receipt) => receipt,
+            Err(DeliveryError::Busy | DeliveryError::Closed) => return Err(Failure::Busy),
+            Err(DeliveryError::Load(StoreError::Conflict)) => return Err(Failure::Conflict),
+            Err(DeliveryError::Durable(_) | DeliveryError::Unknown) => {
+                // Never re-send a command after an uncertain commit. Read the
+                // primary with a fresh session, even on a unique-token race.
+                let mut check = self.backend.open().map_err(|_| Failure::Storage)?;
+                let confirmed = replay(&mut check)?.ok_or(Failure::Storage)?;
+                self.recovery_required.fetch_add(1, Ordering::Relaxed);
+                return Ok(confirmed);
+            }
+            Err(_) => return Err(Failure::Storage),
+        };
+        if matches!(receipt.projection, Projection::Disconnected | Projection::BacklogFull) {
+            self.recovery_required.fetch_add(1, Ordering::Relaxed);
+        }
+        let reasons = receipt.result.reasons().to_vec();
+        Ok(match receipt.result.outcome() {
+            Outcome::Exception => Reply::Rejected(reasons),
+            Outcome::Success | Outcome::WithWarnings => Reply::Accepted(id, reasons),
+        })
+    }
+}

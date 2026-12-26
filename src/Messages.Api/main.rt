@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+
+//! Local Budget CQRS process. Never default to PG environment settings, a
+//! production database, an unauthenticated listener, or a public interface.
+use messages_http as http;
+mod routes;
+mod stream;
+
+use dtf_eventbus::CommandQueue;
+use dtf_postgres::Error;
+use dtf_seedworks::Guid;
+use messages_application::{Backend, Commands};
+use messages_storage::{Events, Stores};
+use std::io::{self, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+#[derive(Clone)]
+struct Budget(Stores);
+
+impl Backend for Budget {
+    type Error = Error;
+    type Events = Events;
+    fn open(&self) -> Result<Events, Error> { self.0.events() }
+    fn next_id(&self) -> Result<Guid, Error> { self.0.next_id() }
+}
+
+struct App {
+    commands: Commands<Budget>,
+    stores: Stores,
+    sent: AtomicUsize,
+    streams: AtomicUsize,
+}
+
+fn run() -> Result<(), &'static str> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--local-budget") || args.next().is_some() {
+        return Err("expected --local-budget (isolated loopback only)");
+    }
+    let token = std::env::var("MESSAGES_LOCAL_TOKEN").map_err(|_| "missing local bearer")?;
+    if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("invalid local bearer");
+    }
+    let pg = std::env::var("MESSAGES_PG_PORT").ok().and_then(|v| v.parse::<u16>().ok()).filter(|p| *p >= 1024 && *p != 5432)
+        .ok_or("set a dedicated test cluster port")?;
+    let port = std::env::var("MESSAGES_HTTP_PORT").unwrap_or_else(|_| "0".into()).parse::<u16>().map_err(|_| "HTTP port")?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "bind")?;
+    let dsn = format!("host=127.0.0.1 hostaddr=127.0.0.1 port={} dbname=messages_sandbox user=messages_app connect_timeout=3 options='-c statement_timeout=15000 -c lock_timeout=12000'", pg);
+    let stores = Stores::new(dsn);
+    stores.migrate().map_err(|_| "schema initialization failed")?;
+    let replayed = stores.recover().map_err(|_| "startup replay failed")?;
+    let recovery = Arc::new(AtomicUsize::new(0));
+    let writer = stores.clone();
+    let reader = stores.clone();
+    let failed = recovery.clone();
+    let queue = CommandQueue::start(128, move |event| writer.save(event), move |event| reader.project(event),
+        move |_, _| { failed.fetch_add(1, Ordering::Relaxed); }).ok_or("queue")?;
+    let commands = Commands::new(Budget(stores.clone()), queue, recovery.clone());
+    let app = Arc::new(App { commands, stores: stores.clone(), sent: AtomicUsize::new(0), streams: AtomicUsize::new(0) });
+    let notifications = app.clone();
+    // A missed dispatch is repair work, not permission to issue another command.
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if recovery.swap(0, Ordering::AcqRel) != 0 && stores.recover().is_err() {
+            recovery.fetch_add(1, Ordering::Relaxed);
+            eprintln!("projection recovery pending");
+        }
+    });
+    println!("Messages Budget http://{} replayed={}", listener.local_addr().map_err(|_| "address")?, replayed);
+    io::stdout().flush().map_err(|_| "stdout")?;
+    http::serve(listener, token, move |req| routes::handle(&app, req),
+        move |req, socket| stream::serve(&notifications, req, socket)).map_err(|_| "HTTP listener failed")
+}
+
+fn main() {
+    if let Err(message) = run() { eprintln!("Messages: {}", message); std::process::exit(1); }
+}

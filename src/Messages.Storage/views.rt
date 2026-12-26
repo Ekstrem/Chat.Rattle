@@ -1,0 +1,220 @@
+//! Messages read side. Only the projector consumes a complete, canonical VO envelope.
+use dtf_postgres::{Client, Error};
+use dtf_serialization::json::{self, Json};
+
+pub fn migrate(db: &mut Client) -> Result<(), Error> {
+    // One atomic statement, including when called inside the host's migration transaction.
+    db.query(r#"DO $migration$
+    BEGIN
+        PERFORM pg_advisory_xact_lock(hashtext('ReadModel.messages.migration'));
+        CREATE SCHEMA IF NOT EXISTS "ReadModel";
+        CREATE TABLE IF NOT EXISTS "ReadModel"."messages" (
+            "Id" uuid NOT NULL, "Product" varchar(64) NOT NULL, "Role" varchar(64) NOT NULL,
+            "Timestamp" bigint NOT NULL, "To" jsonb NOT NULL, "Text" text NOT NULL,
+            "Attachments" jsonb NOT NULL, "ReplyTo" uuid, "ExtendedFields" jsonb NOT NULL,
+            "ReadReceipts" jsonb NOT NULL, "Version" bigint NOT NULL,
+            "CreatedAt" varchar(40) NOT NULL, "UpdatedAt" varchar(40) NOT NULL,
+            CONSTRAINT "PK_messages" PRIMARY KEY ("Id")
+        );
+        CREATE INDEX IF NOT EXISTS "IX_messages_Timestamp" ON "ReadModel"."messages" ("Timestamp");
+
+        CREATE TABLE IF NOT EXISTS "ReadModel"."inbox" (
+            "Id" uuid NOT NULL, "Role" varchar(64) NOT NULL, "MessageId" uuid NOT NULL,
+            "From" varchar(64) NOT NULL, "Text" text NOT NULL, "Timestamp" bigint NOT NULL,
+            "ReadAt" bigint, "Product" varchar(64), "SourceProduct" varchar(64),
+            "Version" bigint NOT NULL DEFAULT 0, CONSTRAINT "PK_inbox" PRIMARY KEY ("Id")
+        );
+        CREATE INDEX IF NOT EXISTS "IX_inbox_Role_Timestamp" ON "ReadModel"."inbox" ("Role", "Timestamp");
+        CREATE INDEX IF NOT EXISTS "IX_inbox_MessageId" ON "ReadModel"."inbox" ("MessageId");
+        CREATE INDEX IF NOT EXISTS "IX_inbox_Product" ON "ReadModel"."inbox" ("Product");
+        CREATE INDEX IF NOT EXISTS "IX_inbox_Product_Role_MessageId"
+            ON "ReadModel"."inbox" ("Product", "Role", "MessageId");
+
+        CREATE TABLE IF NOT EXISTS "ReadModel"."last_read" (
+            "Id" uuid NOT NULL, "Role" varchar(64) NOT NULL, "LastReadAt" bigint,
+            "Product" varchar(64) NOT NULL, CONSTRAINT "PK_last_read" PRIMARY KEY ("Id")
+        );
+        CREATE INDEX IF NOT EXISTS "IX_last_read_Role" ON "ReadModel"."last_read" ("Role");
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_last_read_Product_Role"
+            ON "ReadModel"."last_read" ("Product", "Role");
+    END;
+    $migration$"#, &[])?;
+    Ok(())
+}
+
+// System.Guid(byte[]) reverses the first 4, 2 and 2 bytes of the MD5 digest.
+const GUID: &str = r#"(substr(digest,7,2) || substr(digest,5,2) || substr(digest,3,2) || substr(digest,1,2)
+    || substr(digest,11,2) || substr(digest,9,2) || substr(digest,15,2) || substr(digest,13,2)
+    || substr(digest,17))::uuid"#;
+
+// Both receipt projection and inbox consumption propose one mark per (product, role).
+fn advance_cursors() -> String {
+    format!(r#"INSERT INTO "ReadModel"."last_read" AS saved ("Id", "Product", "Role", "LastReadAt")
+        SELECT {}, product, role, moment
+        FROM (SELECT *, md5('last_read|' || product || '|' || role) AS digest FROM marks) AS keys
+        ORDER BY product, role
+        ON CONFLICT ("Product", "Role") DO UPDATE SET "LastReadAt" = EXCLUDED."LastReadAt"
+        WHERE saved."LastReadAt" IS NULL OR saved."LastReadAt" < EXCLUDED."LastReadAt""#, GUID)
+}
+
+/// The message upsert gates *all* side effects. An older or equal version returns false.
+/// Root.timestamp is the original SendMessage version, even if a later state arrives first.
+pub fn project(db: &mut Client, id: &str, version: i64, full_json: &str) -> Result<bool, Error> {
+    if version <= 0 { return Ok(false); }
+    let sql = format!(r#"WITH envelope AS (
+        SELECT jsonb_object_agg(vo->>'key', vo->'payload') AS body
+        FROM jsonb_array_elements($3::jsonb) AS vo
+        HAVING count(*) = 7 AND count(DISTINCT vo->>'key') = 7
+            AND count(*) FILTER (WHERE (vo->>'key', vo->>'type') IN (
+                ('Root','MessageRoot'), ('Text','MessageText'), ('To','MessageAddressee'),
+                ('Attachments','MessageAttachments'), ('Reply','MessageReply'),
+                ('ExtendedFields','MessageExtendedFields'), ('ReadReceipts','MessageReceipts')
+            )) = 7
+    ), state AS (
+        SELECT body, (body->'Root'->>'timestamp')::bigint AS sent
+        FROM envelope
+        WHERE jsonb_typeof(body->'To'->'items') = 'array'
+          AND jsonb_typeof(body->'ReadReceipts'->'items') = 'array'
+          AND jsonb_typeof(body->'Attachments'->'items') = 'array'
+          AND jsonb_typeof(body->'ExtendedFields'->'items') = 'object'
+    ), written AS (
+        INSERT INTO "ReadModel"."messages" AS saved (
+            "Id", "Product", "Role", "Timestamp", "To", "Text", "Attachments", "ReplyTo",
+            "ExtendedFields", "ReadReceipts", "Version", "CreatedAt", "UpdatedAt"
+        ) SELECT $1::uuid, body->'Root'->>'product', body->'Root'->>'role', sent,
+            body->'To'->'items', body->'Text'->>'value', body->'Attachments'->'items',
+            (body->'Reply'->>'to')::uuid, body->'ExtendedFields'->'items',
+            (SELECT coalesce(jsonb_agg(item - 'addressee' ORDER BY n), '[]'::jsonb)
+             FROM jsonb_array_elements(body->'ReadReceipts'->'items') WITH ORDINALITY AS r(item,n)),
+            $2::bigint,
+            to_char(to_timestamp(sent / 1000.0) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"0000+00:00"'),
+            to_char(to_timestamp($2::bigint / 1000.0) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"0000+00:00"')
+        FROM state
+        ON CONFLICT ("Id") DO UPDATE SET
+            "Product" = EXCLUDED."Product", "Role" = EXCLUDED."Role", "Timestamp" = EXCLUDED."Timestamp",
+            "To" = EXCLUDED."To", "Text" = EXCLUDED."Text", "Attachments" = EXCLUDED."Attachments",
+            "ReplyTo" = EXCLUDED."ReplyTo", "ExtendedFields" = EXCLUDED."ExtendedFields",
+            "ReadReceipts" = EXCLUDED."ReadReceipts", "Version" = EXCLUDED."Version", "UpdatedAt" = EXCLUDED."UpdatedAt"
+        WHERE saved."Version" < EXCLUDED."Version"
+        RETURNING "Id", "Product", "Role", "Timestamp", "To", "Text", "ReadReceipts"
+    ), marks AS (
+        SELECT r.product, r.role, max(r.moment) AS moment
+        FROM written w CROSS JOIN LATERAL jsonb_to_recordset(w."ReadReceipts") AS r(product text, role text, moment bigint)
+        GROUP BY r.product, r.role
+    ), targets AS (
+        SELECT DISTINCT t.product, t.role,
+            md5('inbox|' || t.product || '|' || t.role || '|' || replace(w."Id"::text, '-', '')) AS digest
+        FROM written w CROSS JOIN LATERAL jsonb_to_recordset(w."To") AS t(product text, role text)
+    ), delivered AS (
+        INSERT INTO "ReadModel"."inbox" AS saved (
+            "Id", "Product", "Role", "MessageId", "SourceProduct", "From", "Text", "Timestamp", "Version", "ReadAt"
+        ) SELECT coalesce((SELECT i."Id" FROM "ReadModel"."inbox" i
+                           WHERE i."MessageId" = w."Id" AND i."Product" = t.product AND i."Role" = t.role LIMIT 1), {}),
+            t.product, t.role, w."Id", w."Product", w."Role", w."Text", w."Timestamp", w."Timestamp", m.moment
+        FROM written w CROSS JOIN targets t LEFT JOIN marks m ON m.product = t.product AND m.role = t.role
+        ON CONFLICT ("Id") DO UPDATE SET
+            "SourceProduct" = EXCLUDED."SourceProduct", "From" = EXCLUDED."From", "Text" = EXCLUDED."Text",
+            "Timestamp" = EXCLUDED."Timestamp", "ReadAt" = greatest(saved."ReadAt", EXCLUDED."ReadAt")
+    ), advanced AS ({})
+    SELECT EXISTS (SELECT 1 FROM written) FROM state"#, GUID, advance_cursors());
+    let rows = db.query(&sql, &[Some(id), Some(&version.to_string()), Some(full_json)])?;
+    if rows.len() == 0 { return Err(Error::InvalidData); }
+    Ok(rows.required(0, 0)? == "t")
+}
+
+fn query_json(db: &mut Client, sql: &str, values: &[Option<&str>]) -> Result<Json, Error> {
+    let rows = db.query(sql, values)?;
+    json::parse(&rows.required(0, 0)?).map_err(|_| Error::InvalidData)
+}
+
+pub fn inbox(db: &mut Client, role: &str, product: &str) -> Result<Json, Error> {
+    let key = product.trim();
+    if key.is_empty() || role.trim().is_empty() { return Err(Error::InvalidData); }
+    // Same snapshot for the original cursor, pre-cursor watermark and chronological page.
+    let rows = db.query(r#"WITH prior AS (
+        SELECT (SELECT "LastReadAt" FROM "ReadModel"."last_read"
+                WHERE "Role" = $1::text AND "Product" = $2::text) AS since
+    ), matching AS NOT MATERIALIZED (
+        SELECT * FROM "ReadModel"."inbox"
+        WHERE "Product" = $2::text AND ("Role" = $1::text OR "Role" = 'ALL')
+    ), page AS (
+        SELECT max("Timestamp") AS newest,
+            coalesce(jsonb_agg(jsonb_build_object(
+                'messageId', "MessageId", 'product', coalesce("SourceProduct", "Product", ''),
+                'from', "From", 'timestamp', "Timestamp", 'text', "Text"
+            ) ORDER BY "Timestamp", "Id"), '[]'::jsonb) AS messages
+        FROM matching, prior WHERE since IS NULL OR "Timestamp" > since
+    ) SELECT jsonb_build_object(
+        'role', $1::text, 'product', $3::text, 'since', since, 'readUpTo', coalesce(newest, since, 0),
+        'storeVersion', (SELECT coalesce(max("Version"), 0) FROM matching), 'messages', messages),
+        CASE WHEN newest > coalesce(since, 0) THEN newest END
+    FROM prior, page"#, &[Some(role), Some(key), Some(product)])?;
+    // Do not consume a page the JSON codec cannot read (including its size/node limits).
+    let page = json::parse(&rows.required(0, 0)?).map_err(|_| Error::InvalidData)?;
+    if let Some(moment) = rows.get(0, 1)? {
+        let sql = format!("WITH marks(product, role, moment) AS (VALUES ($1::text, $2::text, $3::bigint)) {}", advance_cursors());
+        db.query(&sql, &[Some(key), Some(role), Some(&moment)])?;
+    }
+    Ok(page)
+}
+
+pub fn read_cursor(db: &mut Client, role: &str, product: &str) -> Result<Json, Error> {
+    query_json(db, r#"SELECT jsonb_build_object('role', $1::text, 'product', $2::text,
+        'lastReadAt', (SELECT "LastReadAt" FROM "ReadModel"."last_read"
+                       WHERE "Role" = $1::text AND "Product" = $2::text))"#, &[Some(role), Some(product)])
+}
+
+// Legacy .NET rows use PascalCase in JSONB. The public contract always uses camelCase.
+const ADDRESSEES: &str = r#"(SELECT coalesce(jsonb_agg(jsonb_build_object(
+    'role', coalesce(a->>'role', a->>'Role'), 'product', coalesce(a->>'product', a->>'Product')
+    ) ORDER BY n), '[]'::jsonb) FROM jsonb_array_elements(m."To") WITH ORDINALITY AS t(a,n))"#;
+
+pub fn recent(db: &mut Client, product: Option<&str>, since: i64, limit: i32) -> Result<Json, Error> {
+    let limit = if limit <= 0 { 200 } else { limit };
+    let sql = format!(r#"SELECT jsonb_strip_nulls(jsonb_build_object('product', $1::text, 'since', $2::bigint,
+        'messages', coalesce(jsonb_agg(jsonb_build_object(
+            'messageId', m."Id", 'product', m."Product", 'from', m."Role", 'to', {},
+            'timestamp', m."Timestamp", 'text', m."Text"
+        ) ORDER BY m."Timestamp", m."Id"), '[]'::jsonb)))
+        FROM (SELECT "Id", "Product", "Role", "To", "Timestamp", "Text" FROM "ReadModel"."messages"
+              WHERE "Timestamp" > $2::bigint AND ($1::text IS NULL OR "Product" = $1::text)
+              ORDER BY "Timestamp" DESC, "Id" DESC LIMIT $3::integer) m"#, ADDRESSEES);
+    query_json(db, &sql, &[product, Some(&since.to_string()), Some(&limit.to_string())])
+}
+
+pub fn last_timestamp(db: &mut Client) -> Result<Json, Error> {
+    query_json(db, r#"SELECT coalesce(max("Timestamp"), 0) FROM "ReadModel"."messages""#, &[])
+}
+
+pub fn search(db: &mut Client, product: Option<&str>, text: Option<&str>, from: Option<&str>,
+    to: Option<&str>, timestamp: Option<i64>, limit: i32) -> Result<Json, Error>
+{
+    let product = product.filter(|s| !s.trim().is_empty());
+    let text = text.filter(|s| !s.trim().is_empty());
+    let from = from.filter(|s| !s.trim().is_empty());
+    let to = to.map(str::trim).filter(|s| !s.is_empty());
+    let timestamp = timestamp.map(|v| v.to_string());
+    let limit = if limit <= 0 { 100 } else { limit };
+    // Match @role, @role@product, ALL and ALL@product before applying the limit.
+    let sql = format!(r#"SELECT coalesce(jsonb_agg(jsonb_build_object(
+            'id', m."Id", 'product', m."Product", 'role', m."Role", 'timestamp', m."Timestamp",
+            'to', {}, 'text', m."Text", 'attachments', m."Attachments", 'replyTo', m."ReplyTo",
+            'extendedFields', m."ExtendedFields", 'readReceipts', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                'product', coalesce(r->>'product', r->>'Product'), 'role', coalesce(r->>'role', r->>'Role'),
+                'moment', coalesce(r->'moment', r->'Moment')
+            ) ORDER BY n), '[]'::jsonb) FROM jsonb_array_elements(m."ReadReceipts") WITH ORDINALITY AS t(r,n))
+        ) ORDER BY m."Timestamp" DESC, m."Id" DESC), '[]'::jsonb)
+        FROM (SELECT * FROM "ReadModel"."messages"
+              WHERE ($1::text IS NULL OR "Product" = $1::text)
+                AND ($2::text IS NULL OR strpos("Text", $2::text) > 0)
+                AND ($3::text IS NULL OR "Role" = $3::text)
+                AND ($4::text IS NULL OR EXISTS (
+                    SELECT 1 FROM jsonb_array_elements("To") a
+                    WHERE lower($4::text COLLATE "C") IN (
+                        lower(coalesce(a->>'role', a->>'Role') COLLATE "C"),
+                        lower((coalesce(a->>'role', a->>'Role') || '@' || coalesce(a->>'product', a->>'Product')) COLLATE "C")
+                    )))
+                AND ($5::bigint IS NULL OR "Timestamp" = $5::bigint)
+              ORDER BY "Timestamp" DESC, "Id" DESC LIMIT $6::integer) m"#, ADDRESSEES);
+    query_json(db, &sql, &[product, text, from, to, timestamp.as_deref(), Some(&limit.to_string())])
+}

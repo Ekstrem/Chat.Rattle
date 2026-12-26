@@ -1,0 +1,285 @@
+use dtf_seedworks::{AggregateResult, Command, Context, Guid, Model, Outcome};
+use messages_domain::{MessageValue, ReadReceipt, Send, add_attachment, invalid_encoding, normalize_legacy,
+    read_message, recipients, send_message, serializer};
+use std::collections::BTreeMap;
+use dtf_serialization::{guid, json::{self, Json}};
+
+const ID: Guid = [1; 16];
+
+fn command(name: &str, version: i64) -> Command {
+    Command {
+        correlation_token: [version as u8; 16], name: name.into(), subject: "@BE".into(), version,
+    }
+}
+
+fn input() -> Send {
+    Send {
+        product: "Chat".into(), role: "@BE".into(), to: "@DO + @LM@XDiary".into(),
+        text: "hello".into(), attachments: Vec::new(), reply_to: None,
+        extended_fields: BTreeMap::new(),
+    }
+}
+
+fn send(input: &Send) -> AggregateResult<MessageValue> {
+    send_message(&Model::empty(ID), &command("SendMessage", 100), input)
+}
+
+fn rejected(result: &AggregateResult<MessageValue>, reason: &str) {
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert!(result.event().is_none());
+    assert!(result.reasons().iter().any(|s| s.contains(reason)), "{:?}", result.reasons());
+}
+
+#[test]
+fn send_preserves_metadata_and_emits_all_seven_values() {
+    let mut message = input();
+    message.attachments = vec![[3; 16], [2; 16], [3; 16]];
+    message.reply_to = Some([5; 16]);
+    message.extended_fields.insert("MiXeD".into(), "#чат\n\"ok\"".into());
+    let result = send(&message);
+    assert_eq!(result.outcome(), Outcome::Success);
+    assert_eq!(result.before(), &Model::empty(ID));
+    let event = result.event().unwrap();
+    assert_eq!(event.context(), Context { name: "Chat", microservice_version: 1 });
+    assert_eq!(event.id(), ID);
+    assert_eq!(event.version(), 0);
+    assert_eq!(event.command(), &command("SendMessage", 100));
+    assert_eq!(event.changes().len(), 7);
+    assert_eq!(event.changes()["Attachments"], Some(MessageValue::Attachments(vec![[3; 16], [2; 16]])));
+    assert_eq!(event.changes()["Reply"], Some(MessageValue::Reply(message.reply_to)));
+    assert_eq!(event.changes()["ExtendedFields"], Some(MessageValue::ExtendedFields(message.extended_fields)));
+    let codec = serializer();
+    let wire = codec.serialize(event.changes()).unwrap();
+    assert_eq!(codec.deserialize(&wire).unwrap(), *event.changes());
+}
+
+#[test]
+fn send_rejects_missing_author_and_duplicate_creation() {
+    rejected(&send(&Send { product: " ".into(), ..input() }), "product");
+    rejected(&send(&Send { role: "\t".into(), ..input() }), "product/role");
+    let first = send(&input());
+    let second = send_message(first.candidate(), &command("SendMessage", 200), &input());
+    rejected(&second, "message: сообщение уже создано");
+    assert_eq!(second.before(), first.candidate());
+}
+
+#[test]
+fn no_unrepresentable_sender_address_or_jsonb_value_is_committed() {
+    let wide = "я".repeat(65);
+    rejected(&send(&Send { role: wide.clone(), ..input() }), "product/role");
+    rejected(&send(&Send { to: format!("@DO@{wide}"), ..input() }), "to:");
+    rejected(&send(&Send { to: "@D\0O".into(), ..input() }), "to:");
+    let mut invalid = input();
+    invalid.extended_fields.insert("value".into(), "x\0y".into());
+    rejected(&send(&invalid), "extendedFields");
+    assert_eq!(send(&Send {role: "я".repeat(64), ..input()}).outcome(), Outcome::Success);
+}
+
+#[test]
+fn send_enforces_utf8_byte_limit_controls_and_bom() {
+    for bad in ["", " \t\r\n", "\u{feff}hi", "hi\u{fffd}", "a\0b", "x\u{85}", "x\u{7f}"] {
+        rejected(&send(&Send { text: bad.into(), ..input() }), "text:");
+    }
+    for unit in ["a", "ё", "😀"] {
+        let text = unit.repeat(32768 / unit.len());
+        assert_eq!(send(&Send { text: text.clone(), ..input() }).outcome(), Outcome::Success);
+        rejected(&send(&Send { text: text + "x", ..input() }), "32768");
+    }
+    let text = "Привет\tмир\r\n😀\u{feff}";
+    let result = send(&Send { text: text.into(), ..input() });
+    assert_eq!(result.event().unwrap().changes()["Text"], Some(MessageValue::Text(text.into())));
+    assert_eq!(invalid_encoding("\u{fffd}\0"), Some("text: невалидный UTF-8 (обнаружен U+FFFD)"));
+    assert_eq!(invalid_encoding("\u{85}"), Some("text: управляющие символы запрещены (кроме \\n, \\r, \\t)"));
+    for valid in ["", "\t\n\r", "\u{feff}hi", text] { assert_eq!(invalid_encoding(valid), None); }
+}
+
+#[test]
+fn send_rejects_recognizable_secrets_without_echoing_text() {
+    let mut samples = vec![
+        format!("ghp_{}", "a".repeat(36)),
+        format!("github_pat_{}", "a_".repeat(11)),
+        format!("AKIA{}", "A2".repeat(8)),
+        format!("eyJ{}.{}.{}", "a".repeat(10), "b_".repeat(10), "-c".repeat(10)),
+    ];
+    for kind in ["OPENSSH", "RSA", "DSA", "EC", "PGP"] {
+        samples.push(format!("-----BEGIN {kind} PRIVATE KEY-----"));
+    }
+    for sample in samples {
+        let result = send(&Send { text: format!("пример: ({sample})"), ..input() });
+        rejected(&result, "обнаружен секрет");
+        assert!(!result.reasons().join(" ").contains(&sample));
+        assert!(result.changes().is_empty());
+    }
+}
+
+#[test]
+fn send_allows_keywords_short_samples_and_non_boundaries() {
+    for text in [
+        "api_key=none password=example token=learning secret=sample".into(),
+        format!("ghp_{}", "a".repeat(35)),
+        format!("github_pat_{}", "a".repeat(21)),
+        format!("жghp_{}", "a".repeat(36)),
+        format!("AKIA{}", "A".repeat(17)),
+        format!("eyJ{}.{}.{}", "a".repeat(10), "b".repeat(19), "c".repeat(20)),
+    ] {
+        assert_eq!(send(&Send { text, ..input() }).outcome(), Outcome::Success);
+    }
+}
+
+#[test]
+fn recipients_preserve_first_spelling_and_scope_broadcast_to_one_product() {
+    let parsed = recipients("+ @do ++ @DO@chat + @DO@XDiary + all@other + ALL@Other", "Chat").unwrap();
+    assert_eq!(parsed, vec![
+        ("Chat".into(), "@do".into()), ("XDiary".into(), "@DO".into()), ("other".into(), "ALL".into()),
+    ]);
+    assert_eq!(recipients("ALL + ALL@XDiary", "Chat").unwrap().len(), 2);
+    for to in ["", "+ +", "DO", "@", "@@P", "@DO@", "@DO@P@Q", "@D O", "ALL@", "ALL@@P",
+               "all@Chat + @DO", "@DO + ALL@chat", "@A@XDiary + ALL@xdiary"] {
+        rejected(&send(&Send { to: to.into(), ..input() }), "to:");
+    }
+}
+
+#[test]
+fn missing_message_and_nil_attachment_never_publish() {
+    let old = Model::empty(ID);
+    let add = command("AddAttachment", 200);
+    for result in [add_attachment(&old, &add, [8; 16]), read_message(&old, &command("ReadMessage", 200), "@DO")] {
+        rejected(&result, "message: сообщение не найдено");
+    }
+    let first = send(&input());
+    rejected(&add_attachment(first.candidate(), &add, [0; 16]), "attachmentId:");
+}
+
+#[test]
+fn read_requires_single_concrete_reader_but_not_membership() {
+    let sent = send(&input());
+    let cmd = command("ReadMessage", 200);
+    for invalid in [" ", "ALL", "all@Chat", "@DO + @LM", "@DO@"] {
+        assert!(read_message(sent.candidate(), &cmd, invalid).event().is_none());
+    }
+    let first = read_message(sent.candidate(), &cmd, "@AR");
+    let other = read_message(first.candidate(), &command("ReadMessage", 300), "@AR@XDiary");
+    let reread = read_message(other.candidate(), &command("ReadMessage", 400), "@ar@chat");
+    let delta = reread.event().unwrap().changes();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta["ReadReceipts"], Some(MessageValue::ReadReceipts(vec![
+        ReadReceipt { product: "XDiary".into(), role: "@AR".into(), moment: 300, addressee: String::new() },
+        ReadReceipt { product: "chat".into(), role: "@ar".into(), moment: 400, addressee: String::new() },
+    ])));
+}
+
+#[test]
+fn version_collisions_warn_and_overflow_blocks_publication() {
+    let sent = send(&input());
+    let cmd = command("AddAttachment", 100);
+    let added = add_attachment(sent.candidate(), &cmd, [4; 16]);
+    assert_eq!(added.outcome(), Outcome::WithWarnings);
+    assert!(added.reasons()[0].contains("previous+1"));
+    assert_eq!(added.event().unwrap().version(), 100);
+    assert_eq!(added.event().unwrap().command().version, 101);
+    let read = read_message(added.candidate(), &command("ReadMessage", 50), "@DO");
+    assert_eq!(read.outcome(), Outcome::WithWarnings);
+    assert_eq!(read.candidate().command().version, 102);
+    assert!(matches!(&read.candidate().values()["ReadReceipts"], Some(MessageValue::ReadReceipts(r)) if r[0].moment == 102));
+    let last = read_message(read.candidate(), &command("ReadMessage", i64::MAX), "@DO");
+    assert_eq!(last.outcome(), Outcome::Success);
+    rejected(&add_attachment(last.candidate(), &cmd, [3; 16]), "максимум");
+    rejected(&send_message(&Model::empty(ID), &command("SendMessage", 0), &input()), "version:");
+}
+
+#[test]
+fn replay_of_serialized_deltas_recreates_each_immutable_candidate() {
+    let sent = send(&input());
+    let added = add_attachment(sent.candidate(), &command("AddAttachment", 200), [2; 16]);
+    let duplicate = add_attachment(added.candidate(), &command("AddAttachment", 300), [2; 16]);
+    let read = read_message(duplicate.candidate(), &command("ReadMessage", 400), "@DO");
+    assert_eq!(added.changes().len(), 1);
+    assert_eq!(added.changes()["Attachments"], Some(MessageValue::Attachments(vec![[2; 16]])));
+    assert!(duplicate.event().unwrap().changes().is_empty());
+    assert_eq!(duplicate.candidate().command().version, 300);
+    let codec = serializer();
+    let mut replay = Model::empty(ID);
+    for operation in [&sent, &added, &duplicate, &read] {
+        let event = operation.event().unwrap();
+        assert_eq!(replay.key().version, event.version());
+        let wire = codec.serialize(event.changes()).unwrap();
+        let mut values = replay.values().clone();
+        values.extend(codec.deserialize(&wire).unwrap());
+        replay = Model::from_key(event.recorded_key(), Some(event.command()), values);
+        assert_eq!(&replay, operation.candidate());
+    }
+    assert_eq!(replay.values()["Root"], sent.candidate().values()["Root"]);
+}
+
+// .NET chat-vo-envelope.json. Object member order and array order by VO key are immaterial.
+const GOLDEN: &str = r#"[
+    {"key":"Root","type":"MessageRoot","payload":{"product":"Chat","role":"@BE","timestamp":1765000000000}},
+    {"key":"Text","type":"MessageText","payload":{"value":"\u041F\u0440\u0438\u0432\u0435\u0442 \uD83D\uDE00"}},
+    {"key":"To","type":"MessageAddressee","payload":{"items":[{"product":"XDiary","role":"@LM"}],"to":[]}},
+    {"key":"Attachments","type":"MessageAttachments","payload":{"items":["00112233-4455-6677-8899-aabbccddeeff"]}},
+    {"key":"Reply","type":"MessageReply","payload":{"to":null}},
+    {"key":"ExtendedFields","type":"MessageExtendedFields","payload":{"items":{"channel":"ops"}}},
+    {"key":"ReadReceipts","type":"MessageReceipts","payload":{"items":[{"product":"XDiary","role":"@LM","moment":1765000001000,"addressee":""}]}}
+]"#;
+
+fn sorted_rows(wire: &str) -> Vec<Json> {
+    let Json::Array(mut rows) = json::parse(wire).unwrap() else { panic!("expected VO array") };
+    rows.sort_by_key(|row| match row {
+        Json::Object(map) => match &map["key"] {
+            Json::String(key) => key.clone(),
+            _ => panic!("expected VO key"),
+        },
+        _ => panic!("expected VO envelope"),
+    });
+    rows
+}
+
+#[test]
+fn envelope_matches_dotnet_golden_in_both_directions() {
+    let mut message = input();
+    message.text = "Привет 😀".into();
+    message.to = "@LM@XDiary".into();
+    message.attachments.push(guid::parse("00112233-4455-6677-8899-aabbccddeeff").unwrap());
+    message.extended_fields.insert("channel".into(), "ops".into());
+    let sent = send_message(&Model::empty(ID), &command("SendMessage", 1765000000000), &message);
+    let read = read_message(sent.candidate(), &command("ReadMessage", 1765000001000), "@LM@XDiary");
+    let expected = read.candidate().values();
+    let codec = serializer();
+    assert_eq!(&codec.deserialize(GOLDEN).unwrap(), expected);
+    assert_eq!(sorted_rows(&codec.serialize(expected).unwrap()), sorted_rows(GOLDEN));
+}
+
+#[test]
+fn legacy_addresses_use_sender_after_rehydration_and_normalize_once() {
+    let mut values = serializer().deserialize(r#"[
+        {"key":"To","type":"MessageAddressee","payload":{"to":["@DO","ALL@XDiary"]}},
+        {"key":"ReadReceipts","type":"MessageReceipts","payload":{"items":[{"addressee":"@DO","moment":99}]}}
+    ]"#).unwrap();
+    assert!(normalize_legacy(&mut values).is_err());
+    values.insert("Root".into(), send(&input()).changes()["Root"].clone());
+    normalize_legacy(&mut values).unwrap();
+    assert_eq!(values["To"], Some(MessageValue::To {
+        items: vec![("Chat".into(), "@DO".into()), ("XDiary".into(), "ALL".into())], to: Vec::new(),
+    }));
+    assert_eq!(values["ReadReceipts"], Some(MessageValue::ReadReceipts(vec![ReadReceipt {
+        product: "Chat".into(), role: "@DO".into(), moment: 99, addressee: String::new(),
+    }])));
+    let once = values.clone();
+    normalize_legacy(&mut values).unwrap();
+    assert_eq!(values, once);
+}
+
+#[test]
+fn envelope_rejects_unregistered_aliases_bad_types_and_invalid_guids() {
+    let codec = serializer();
+    for invalid in [
+        r#"[{"key":"Text","type":"Other","payload":{"value":"x"}}]"#,
+        r#"[{"key":"To","type":"MessageAddressee","payload":{"items":["@LM"]}}]"#,
+        r#"[{"key":"Text","type":"MessageText","payload":{"value":true}}]"#,
+        r#"[{"key":"Reply","type":"MessageReply","payload":{"to":"123"}}]"#,
+        r#"[{"key":"ReadReceipts","type":"MessageReceipts","payload":{"items":[{}]}}]"#,
+        r#"[{"key":"ExtendedFields","type":"MessageExtendedFields","payload":{"items":{"x":4}}}]"#,
+    ] {
+        assert!(codec.deserialize(invalid).is_err());
+    }
+}

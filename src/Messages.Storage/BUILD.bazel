@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "messages_storage",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
+        "//postgres:dtf_postgres", "//src/Messages.Domain:messages_domain",
+    ],
+    visibility = ["//src:__subpackages__"],
+)

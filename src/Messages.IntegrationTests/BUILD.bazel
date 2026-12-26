@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "messages_integration_tests",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//testing:dtf_testing", "//eventbus:dtf_eventbus",
+        "//src/Messages.Domain:messages_domain", "//src/Messages.DomainServices:messages_domain_services",
+        "//src/Messages.InternalContracts:messages_internal_contracts",
+    ],
+    testonly = True,
+)
+
+rattle_test(
+    name = "integration_test",
+    crate = ":messages_integration_tests",
+    testonly = True,
+    proved = False,
+    size = "small",
+)

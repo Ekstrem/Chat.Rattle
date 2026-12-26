@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+
+//! Typed composition checks. Real HTTP + PostgreSQL barriers are in tools/live.py.
+#[cfg(test)]
+mod tests;

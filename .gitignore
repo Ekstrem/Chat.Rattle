@@ -1,0 +1,8 @@
+.tools/
+.work/
+__pycache__/
+*.pyc
+bazel-*
+.env
+*.pem
+*.key
