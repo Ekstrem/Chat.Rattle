@@ -39,7 +39,7 @@ def request(port, path, jwt=None, data=None, status=200):
 def reference(stand, name, binary, key, machine=None, access=None):
     # Each process owns its own temporary database; never use loaded application settings.
     database = 'oracle_' + name
-    output([*stand.psql, 'postgres'], stand.env, f'CREATE DATABASE {database} OWNER messages_app;\n')
+    password = stand.database(database, database)
     port = available_port()
     folder = stand.folder / name
     folder.mkdir()
@@ -49,13 +49,13 @@ def reference(stand, name, binary, key, machine=None, access=None):
                DOTNET_GENERATE_ASPNET_CERTIFICATE='false', AuthMode='required', NO_PROXY='*')
     if name == 'rust':
         cmd = [binary]
-        dsn = f'postgres://messages_app:{stand.password}@{LOOP}:{stand.port}/{database}?sslmode=disable'
+        dsn = f'postgres://{database}:{password}@{LOOP}:{stand.port}/{database}?sslmode=disable'
         env.update(CHAT_JWT_SIGNING_KEY=key, CHAT_LISTEN_ADDR=f'{LOOP}:{port}', DEPLOYMENT_PROFILE='BudgetCqrs',
                    CHAT_POSTGRES_URL=dsn, CHAT_READ_POSTGRES_URL=dsn, CHAT_ACCESS_CONTROL_TOKEN=machine,
                    CHAT_ACCESS_CONTROL_URL=f'http://{LOOP}:{access}/', CHAT_SSE_HEARTBEAT_MS='250')
     else:
         cmd = [shutil.which('dotnet'), binary]
-        dsn = f'Host={LOOP};Port={stand.port};Database={database};Username=messages_app;Password={stand.password};SSL Mode=Disable'
+        dsn = f'Host={LOOP};Port={stand.port};Database={database};Username={database};Password={password};SSL Mode=Disable'
         env.update(Jwt__SigningKey=key, ConnectionStrings__CommandDb=dsn, ConnectionStrings__ReadDb=dsn,
                    ASPNETCORE_ENVIRONMENT='Production', ASPNETCORE_URLS=f'http://{LOOP}:{port}',
                    Logging__LogLevel__Default='Warning')
@@ -112,6 +112,14 @@ def compare(s, args):
         app = stack.enter_context(contextlib.ExitStack())
         app.enter_context(s.api(secure=security))
         hosts['rattle'] = s.http
+        identities = ['messages_app'] + ['oracle_' + name for name in hosts if name != 'rattle'] + ['oracle_access']
+        assert s.sql('''SELECT count(*) FROM pg_roles r CROSS JOIN pg_database d
+                        WHERE r.rolname <> 'messages_owner' AND r.rolcanlogin AND d.datname IN
+                        ('messages_sandbox', 'oracle_dotnet', 'oracle_access', 'oracle_rust')
+                        AND has_database_privilege(r.oid, d.oid, 'CONNECT') AND d.datdba <> r.oid''') == '0'
+        assert int(s.sql('''SELECT count(*) FROM pg_roles WHERE rolcanlogin AND NOT rolsuper
+                            AND NOT rolcreatedb AND NOT rolcreaterole''')) == len(identities)
+        print(f'PASS {len(identities)} distinct restricted database roles, no cross-service CONNECT', flush=True)
 
         def grant(mode, destination, enable):
             action = 'grant' if enable else 'revoke'

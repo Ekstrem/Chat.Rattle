@@ -9,8 +9,8 @@ pub fn submit<E: std::marker::Send + 'static>(queue: &CommandQueue<MessageValue,
     repository: &mut dyn ModelRepository<MessageValue, E>, listener: &mut dyn FnMut(&AggregateResult<MessageValue>),
     id: Guid, current: i64, now: i64, change: Change, ct: &Cancellation,
 ) -> Result<Completion<MessageValue, E>, DeliveryError<E>> {
-    // Send and follow-up operations share the .NET version policy. A command
-    // timestamp is not a global event cursor; compare heads in the writer too.
+    // Keep the per-stream .NET guard even when the Budget host passes an
+    // ordered clock. Imported versions may tie; the writer still checks CAS.
     let version = now.max(current.checked_add(1).ok_or(DeliveryError::WrongBase)?);
     let command = Command { name: change.action.name().to_string(), correlation_token: change.token,
         subject: change.subject, version };

@@ -57,8 +57,11 @@ class Stand:
         self.folder = folder
         self.port = available_port()
         self.token = secrets.token_urlsafe(36)
-        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('PG', 'MESSAGES_', 'PSQL'))}
+        # A child needs system paths, not the developer's or CI runner's credentials.
+        keep = {'SYSTEMROOT', 'WINDIR', 'PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMDRIVE'}
+        self.env = {k: v for k, v in os.environ.items() if k.upper() in keep}
         self.env.update(PATH=str(pg) + os.pathsep + self.env['PATH'], LC_ALL='C', PGCLIENTENCODING='UTF8',
+                        HOME=str(folder), USERPROFILE=str(folder), APPDATA=str(folder), LOCALAPPDATA=str(folder),
                         TMP=str(folder), TEMP=str(folder), TMPDIR=str(folder), PGPASSWORD=secrets.token_hex(32))
         self.psql = [pg / 'psql', '-X', '-qAt', '-w', '-v', 'ON_ERROR_STOP=1', '-h', LOOP,
                      '-p', str(self.port), '-U', 'messages_owner']
@@ -82,16 +85,22 @@ class Stand:
         try:
             subprocess.run([*ctl, '-l', self.folder / 'cluster.log', '-o', opts, 'start'],
                            stdout=subprocess.DEVNULL, env=pg_env, check=True, timeout=40)
-            self.password = secrets.token_hex(32)
-            # Never pass the generated password on a command line or to the HTTP client.
-            output([*self.psql, 'postgres'], self.env,
-                   f"CREATE USER messages_app NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{self.password}';\n"
-                   f'CREATE DATABASE {DB} OWNER messages_app;\n')
+            self.password = self.database(DB, 'messages_app')
             yield
         finally:
             if (data / 'postmaster.pid').exists():
                 output([*ctl, '-m', 'fast', 'stop'], pg_env)
             print('cluster stopped', flush=True)
+
+    def database(self, name, user):
+        if (name, user) not in {(DB, 'messages_app'), ('oracle_access', 'oracle_access'),
+                                ('oracle_dotnet', 'oracle_dotnet'), ('oracle_rust', 'oracle_rust')}:
+            raise ValueError('unknown sandbox identity')
+        password = secrets.token_hex(32)
+        output([*self.psql, 'postgres'], self.env,
+               f"CREATE USER {user} NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{password}';\n"
+               f'CREATE DATABASE {name} OWNER {user}; REVOKE CONNECT ON DATABASE {name} FROM PUBLIC;\n')
+        return password
 
     def sql(self, sql):
         return output([*self.psql, DB], self.env, sql + ';\n')
@@ -358,8 +367,9 @@ def main():
     if args.demo:
         suites = [demo]
     else:
+        from inbox import exercise_inbox
         from protected import exercise_secure
-        suites = [exercise, exercise_secure]
+        suites = [exercise, exercise_secure, exercise_inbox]
     for suite in suites:
         with tempfile.TemporaryDirectory(prefix='cluster-', dir=tmp) as folder:
             stand = Stand(args.binary.resolve(strict=True), args.pg_bin.resolve(strict=True), Path(folder))

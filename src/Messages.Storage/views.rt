@@ -47,17 +47,24 @@ const GUID: &str = r#"(substr(digest,7,2) || substr(digest,5,2) || substr(digest
     || substr(digest,11,2) || substr(digest,9,2) || substr(digest,15,2) || substr(digest,13,2)
     || substr(digest,17))::uuid"#;
 
-// Both receipt projection and inbox consumption propose one mark per (product, role).
+// The same transaction-level lock protects creation of the first marker from
+// both directions. Receipt projection acquires multiple keys in a stable order.
+fn marker_lock(product: &str, role: &str) -> String {
+    format!("pg_advisory_xact_lock(hashtextextended(jsonb_build_array('inbox', {}, {})::text, 1))", product, role)
+}
+
 fn advance_cursors() -> String {
     format!(r#"INSERT INTO "ReadModel"."last_read" AS saved ("Id", "Product", "Role", "LastReadAt")
         SELECT {}, product, role, moment
-        FROM (SELECT *, md5('last_read|' || product || '|' || role) AS digest FROM marks) AS keys
+        FROM (SELECT *, md5('last_read|' || product || '|' || role) AS digest, {} AS guard
+            FROM marks ORDER BY product, role) AS keys
         ORDER BY product, role
         ON CONFLICT ("Product", "Role") DO UPDATE SET "LastReadAt" = EXCLUDED."LastReadAt"
-        WHERE saved."LastReadAt" IS NULL OR saved."LastReadAt" < EXCLUDED."LastReadAt""#, GUID)
+        WHERE saved."LastReadAt" IS NULL OR saved."LastReadAt" < EXCLUDED."LastReadAt""#, GUID, marker_lock("product", "role"))
 }
 
-/// The message upsert gates *all* side effects. An older or equal version returns false.
+/// Older versions are inert. Equal versions may repair a missing delivery or
+/// receipt-derived cursor but must not overwrite an intact projection.
 /// Root.timestamp is the original SendMessage version, even if a later state arrives first.
 pub fn project(db: &mut Client, id: &str, version: i64, full_json: &str) -> Result<bool, Error> {
     if version <= 0 { return Ok(false); }
@@ -77,7 +84,7 @@ pub fn project(db: &mut Client, id: &str, version: i64, full_json: &str) -> Resu
           AND jsonb_typeof(body->'ReadReceipts'->'items') = 'array'
           AND jsonb_typeof(body->'Attachments'->'items') = 'array'
           AND jsonb_typeof(body->'ExtendedFields'->'items') = 'object'
-    ), written AS (
+    ), changed AS (
         INSERT INTO "ReadModel"."messages" AS saved (
             "Id", "Product", "Role", "Timestamp", "To", "Text", "Attachments", "ReplyTo",
             "ExtendedFields", "ReadReceipts", "Version", "CreatedAt", "UpdatedAt"
@@ -97,6 +104,12 @@ pub fn project(db: &mut Client, id: &str, version: i64, full_json: &str) -> Resu
             "ReadReceipts" = EXCLUDED."ReadReceipts", "Version" = EXCLUDED."Version", "UpdatedAt" = EXCLUDED."UpdatedAt"
         WHERE saved."Version" < EXCLUDED."Version"
         RETURNING "Id", "Product", "Role", "Timestamp", "To", "Text", "ReadReceipts"
+    ), written AS (
+        SELECT * FROM changed
+        UNION ALL
+        SELECT "Id", "Product", "Role", "Timestamp", "To", "Text", "ReadReceipts"
+        FROM "ReadModel"."messages" WHERE "Id"=$1::uuid AND "Version"=$2::bigint
+            AND NOT EXISTS (SELECT 1 FROM changed)
     ), marks AS (
         SELECT r.product, r.role, max(r.moment) AS moment
         FROM written w CROSS JOIN LATERAL jsonb_to_recordset(w."ReadReceipts") AS r(product text, role text, moment bigint)
@@ -114,9 +127,15 @@ pub fn project(db: &mut Client, id: &str, version: i64, full_json: &str) -> Resu
         FROM written w CROSS JOIN targets t LEFT JOIN marks m ON m.product = t.product AND m.role = t.role
         ON CONFLICT ("Id") DO UPDATE SET
             "SourceProduct" = EXCLUDED."SourceProduct", "From" = EXCLUDED."From", "Text" = EXCLUDED."Text",
-            "Timestamp" = EXCLUDED."Timestamp", "ReadAt" = greatest(saved."ReadAt", EXCLUDED."ReadAt")
-    ), advanced AS ({})
-    SELECT EXISTS (SELECT 1 FROM written) FROM state"#, GUID, advance_cursors());
+            "Timestamp" = EXCLUDED."Timestamp", "Version" = EXCLUDED."Version",
+            "ReadAt" = greatest(saved."ReadAt", EXCLUDED."ReadAt")
+        WHERE (saved."SourceProduct", saved."From", saved."Text", saved."Timestamp", saved."Version", saved."ReadAt")
+            IS DISTINCT FROM (EXCLUDED."SourceProduct", EXCLUDED."From", EXCLUDED."Text", EXCLUDED."Timestamp",
+                EXCLUDED."Version", greatest(saved."ReadAt", EXCLUDED."ReadAt"))
+        RETURNING 1
+    ), advanced AS ({} RETURNING 1)
+    SELECT EXISTS (SELECT 1 FROM changed UNION ALL SELECT 1 FROM delivered UNION ALL SELECT 1 FROM advanced)
+    FROM state"#, GUID, advance_cursors());
     let rows = db.query(&sql, &[Some(id), Some(&version.to_string()), Some(full_json)])?;
     if rows.len() == 0 { return Err(Error::InvalidData); }
     Ok(rows.required(0, 0)? == "t")
@@ -130,6 +149,21 @@ fn query_json(db: &mut Client, sql: &str, values: &[Option<&str>]) -> Result<Jso
 pub fn inbox(db: &mut Client, role: &str, product: &str) -> Result<Json, Error> {
     let key = product.trim();
     if key.is_empty() || role.trim().is_empty() { return Err(Error::InvalidData); }
+    // Two consumers must not both see the previous marker, even if there is
+    // no last_read row to lock yet. The page needs a NEW snapshot after waiting.
+    db.query("BEGIN ISOLATION LEVEL READ COMMITTED", &[])?;
+    let attempt = (|| {
+        let lock = format!("SELECT {}", marker_lock("$1::text", "$2::text"));
+        db.query(&lock, &[Some(key), Some(role)])?;
+        consume(db, role, key, product)
+    })();
+    match attempt {
+        Ok(page) => { db.query("COMMIT", &[])?; Ok(page) }
+        Err(e) => { db.query("ROLLBACK", &[])?; Err(e) }
+    }
+}
+
+fn consume(db: &mut Client, role: &str, key: &str, product: &str) -> Result<Json, Error> {
     // Same snapshot for the original cursor, pre-cursor watermark and chronological page.
     let rows = db.query(r#"WITH prior AS (
         SELECT (SELECT "LastReadAt" FROM "ReadModel"."last_read"

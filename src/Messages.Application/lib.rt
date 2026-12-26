@@ -5,6 +5,7 @@ use dtf_seedworks::{Cancellation, Guid, ModelRepository, Outcome, StoreError, ha
 use messages_domain::MessageValue;
 use messages_domain_services::submit;
 use messages_internal_contracts::{Action, Change, Reply};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,7 @@ pub trait Backend: Clone + Send + Sync + 'static {
 pub struct Commands<B: Backend> {
     backend: B,
     queue: CommandQueue<MessageValue, B::Error>,
+    admitted: Mutex<i64>,
     pub decisions: AtomicUsize,
     pub recovery_required: std::sync::Arc<AtomicUsize>,
 }
@@ -26,8 +28,9 @@ pub struct Commands<B: Backend> {
 pub enum Failure { Busy, Storage, Clock, Conflict }
 
 impl<B: Backend> Commands<B> {
-    pub fn new(backend: B, queue: CommandQueue<MessageValue, B::Error>, recovery: std::sync::Arc<AtomicUsize>) -> Self {
-        Self { backend, queue, decisions: AtomicUsize::new(0), recovery_required: recovery }
+    pub fn new(backend: B, queue: CommandQueue<MessageValue, B::Error>, recovery: std::sync::Arc<AtomicUsize>,
+        recovered_version: i64) -> Self {
+        Self { backend, queue, admitted: Mutex::new(recovered_version), decisions: AtomicUsize::new(0), recovery_required: recovery }
     }
 
     pub fn execute(&self, request: Change) -> Result<Reply, Failure> {
@@ -80,10 +83,22 @@ impl<B: Backend> Commands<B> {
             let Some(previous) = state else { return Ok(Reply::Missing(id)); };
             (id, previous.key().version)
         } else { (self.backend.next_id().map_err(|_| Failure::Storage)?, 0) };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Failure::Clock)?.as_millis();
-        let now = i64::try_from(now).map_err(|_| Failure::Clock)?;
-        let admission = submit(&self.queue, &mut repo, &mut |_| { self.decisions.fetch_add(1, Ordering::Relaxed); },
-            id, base, now, change, &ct);
+        // A public timestamp cursor cannot express half a millisecond's worth
+        // of deliveries. Order the clock AND admission to the one FIFO writer;
+        // a counter alone would still allow an older request to enqueue last.
+        let admission = {
+            let mut last = self.admitted.lock().map_err(|_| Failure::Clock)?;
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Failure::Clock)?.as_millis();
+            let floor = (*last).max(base).checked_add(1).ok_or(Failure::Clock)?;
+            let tick = i64::try_from(wall).map_err(|_| Failure::Clock)?.max(floor);
+            let mut accepted = false;
+            let pending = submit(&self.queue, &mut repo, &mut |decision| {
+                self.decisions.fetch_add(1, Ordering::Relaxed);
+                accepted = decision.event().is_some();
+            }, id, base, tick, change, &ct);
+            if pending.is_ok() && accepted { *last = tick; }
+            pending
+        };
         drop(repo);
         // The socket has its own worker. Do not retain a database session or
         // lock while waiting for the durable write; projection has its own queue.

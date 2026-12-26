@@ -13,17 +13,28 @@ use dtf_postgres::rebuild::{EventProjector, rebuild_full};
 use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Guid, Model, ModelRepository, StoreError};
 use dtf_serialization::{Serializer, guid};
 use messages_domain::{MessageCodec, MessageValue, normalize_legacy, serializer};
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
 
 pub type Events = FullEventStore<Serializer<MessageCodec>>;
 type Message = Model<MessageValue>;
 
 #[derive(Clone)]
-pub struct Stores { dsn: String, event_schema: &'static str }
+pub struct Stores { dsn: String, event_schema: &'static str, projected: Arc<Mutex<i64>> }
 
 impl Stores {
-    pub fn new(dsn: String) -> Self { Self { dsn, event_schema: "Commands" } }
+    pub fn new(dsn: String) -> Self { Self { dsn, event_schema: "Commands", projected: Arc::new(Mutex::new(0)) } }
 
     pub fn reader(&self) -> Result<Client, Error> { Client::connect(&self.dsn) }
+
+    // Budget has exactly one local admission clock and queue. Hold this session
+    // for the process lifetime; this is not a distributed failover protocol.
+    pub fn claim_budget(&self) -> Result<Client, Error> {
+        let mut lease = self.reader()?;
+        let row = lease.query("SELECT pg_try_advisory_lock(hashtextextended('Messages.Budget', 2))", &[])?;
+        if row.required(0, 0)? != "t" { return Err(Error::Conflict); }
+        Ok(lease)
+    }
 
     pub fn events(&self) -> Result<Events, Error> {
         Ok(FullEventStore::new(EventLog::new(Client::connect(&self.dsn)?, self.event_schema)?, serializer()))
@@ -36,6 +47,8 @@ impl Stores {
         // requires a single committed owner, including races on distinct IDs.
         read.query(r#"CREATE UNIQUE INDEX IF NOT EXISTS "UX_Messages_CorrelationToken"
             ON "Commands"."DomainEvents" ("CorrelationToken")"#, &[])?;
+        read.query(r#"CREATE INDEX IF NOT EXISTS "IX_Messages_Version"
+            ON "Commands"."DomainEvents" ("Version")"#, &[])?;
         self.event_schema = imported::schema(&mut read)?;
         views::migrate(&mut read)?;
         notifications::migrate(&mut read)
@@ -55,19 +68,35 @@ impl Stores {
     }
 
     pub fn project(&self, event: &DomainEvent<MessageValue>) -> Result<(), Error> {
+        // Serialize only projection and rebuild, never the command writer or
+        // queries. A missed dispatch (also after a journal failure) must not let
+        // a newer projection advance a timestamp cursor past the missing send.
+        let mut through = self.projected.lock().map_err(|_| Error::Conflict)?;
+        let version = event.command().version;
+        if version <= *through { return Ok(()); }
+        let mut db = self.reader()?;
+        let gap = db.query(r#"SELECT 1 FROM "Commands"."DomainEvents"
+            WHERE "Version" > $1::bigint AND "Version" < $2::bigint LIMIT 1"#,
+            &[Some(&through.to_string()), Some(&version.to_string())])?;
+        if gap.len() != 0 { return Err(Error::Conflict); }
         // A later command may already be visible. Never attach a newer state
         // to an older version; an attachment event need not contain the root.
-        let version = event.command().version;
         let state = self.events()?.through(event.id(), version, &Cancellation::new())
             .map_err(storage_error)?.ok_or(Error::InvalidData)?;
         if state.key().version != version { return Err(Error::Conflict); }
-        write_view(&mut self.reader()?, &state).map(|_| ())
+        write_view(&mut db, &state)?;
+        *through = version;
+        Ok(())
     }
 
-    pub fn recover(&self) -> Result<usize, Error> {
-        let stats = rebuild_full(&mut self.events()?, &Cancellation::new(), || Ok(Replay(self.reader()?)))
+    pub fn recover(&self) -> Result<(usize, i64), Error> {
+        let mut through = self.projected.lock().map_err(|_| Error::Conflict)?;
+        // Use the exact snapshot replayed, not a later MAX() racing the writer.
+        let latest = Cell::new(0);
+        let stats = rebuild_full(&mut self.events()?, &Cancellation::new(), || Ok(Replay(self.reader()?, &latest)))
             .map_err(storage_error)?;
-        Ok(stats.processed)
+        *through = latest.get();
+        Ok((stats.processed, *through))
     }
 }
 
@@ -82,9 +111,9 @@ fn write_view(db: &mut Client, state: &Message) -> Result<bool, Error> {
     views::project(db, &guid::format(state.key().id), state.key().version, &data)
 }
 
-struct Replay(Client);
+struct Replay<'a>(Client, &'a Cell<i64>);
 
-impl EventProjector<MessageValue> for Replay {
+impl EventProjector<MessageValue> for Replay<'_> {
     fn project_from_entry(&mut self, entry: &Entry, _: &Message, after: &Message, ct: &Cancellation)
         -> Result<bool, StoreError<Error>>
     {
@@ -92,6 +121,8 @@ impl EventProjector<MessageValue> for Replay {
         if entry.command.name == "SendMessage" {
             notifications::append(&mut self.0, entry.id, &entry.command, after.values()).map_err(StoreError::Backend)?;
         }
-        write_view(&mut self.0, after).map_err(StoreError::Backend)
+        let changed = write_view(&mut self.0, after).map_err(StoreError::Backend)?;
+        self.1.set(entry.command.version);
+        Ok(changed)
     }
 }
