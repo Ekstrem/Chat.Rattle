@@ -109,7 +109,6 @@ fn get(app: &App, req: &Request) -> Result<Response, Response> {
             db.query("SELECT 1", &[]).map_err(|_| error(503,"Хранилище недоступно"))?;
             return Ok(response(200, Json::Object(BTreeMap::from([("status".into(), Json::String("ok".into()))]))));
         }
-        _ if req.principal.is_none() => return Err(error(401, "identity")),
         "/metrics" => return Ok(Response { status: 200, correlation: None, body: format!(concat!(
             "# TYPE chat_service_info gauge\nchat_service_info{{otel_scope_name=\"Chat.Service\",service=\"chat-messages\",service_name=\"chat-messages\"}} 1\n",
             "# TYPE chat_sse_events_sent_total counter\nchat_sse_events_sent_total{{event_type=\"chat.message-addressed.v1\",otel_scope_name=\"Chat.Sse\"}} {}\n",
@@ -118,21 +117,24 @@ fn get(app: &App, req: &Request) -> Result<Response, Response> {
         _ => (),
     }
     let principal = req.principal.as_ref().ok_or_else(|| error(401, "identity"))?;
+    if matches!(req.path.as_str(), "/messages/inbox" | "/messages/read-cursor") {
+        let role = required("role")?;
+        let product = required("product")?;
+        let consume = req.path == "/messages/inbox";
+        // A case-insensitive identity check must not let one agent consume a
+        // broadcast again by spelling its own role differently in the URL.
+        let role = if consume || !principal.is_service() { principal.require_self(Some(product), role)? } else { role };
+        let mut db = app.stores.reader().map_err(|_| error(503,"Хранилище недоступно"))?;
+        let page = if consume { views::inbox(&mut db, role, product) } else { views::read_cursor(&mut db, role, product) };
+        return page.map(|body| response(200,body)).map_err(|_| error(500,"Ошибка чтения"));
+    }
     let scope = match req.path.as_str() {
-        "/messages/inbox" | "/messages/read-cursor" => {
-            let role = required("role")?;
-            let product = required("product")?;
-            if req.path == "/messages/inbox" || !principal.is_service() { principal.require_self(Some(product), role)?; }
-            None
-        }
         "/messages/recent" | "/messages/search" => principal.read_scope(param("product"))?,
         "/messages/last-timestamp" => None,
         _ => return Err(error(404,"route")),
     };
     let mut db = app.stores.reader().map_err(|_| error(503,"Хранилище недоступно"))?;
     let answer = match req.path.as_str() {
-        "/messages/inbox" => views::inbox(&mut db, required("role")?, required("product")?),
-        "/messages/read-cursor" => views::read_cursor(&mut db, required("role")?, required("product")?),
         "/messages/recent" => views::recent(&mut db, scope, number("since")?.unwrap_or(0), limit(200)?),
         "/messages/search" => views::search(&mut db, scope, param("text"), param("from"), param("to"), number("timestamp")?, limit(100)?),
         "/messages/last-timestamp" => views::last_timestamp(&mut db),

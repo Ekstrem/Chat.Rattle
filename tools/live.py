@@ -240,9 +240,10 @@ def exercise(s):
                                occurredAt=page['storeVersion'], **{'from': '@BE'})
             assert s.replay(pointers[0]['eventId']) == ptr
             s.call(STREAM, status=400, headers={'Last-Event-ID': guid()}, raw=True)
-            headers, metrics = s.call('/metrics', raw=True)
+            headers, metrics = s.call('/metrics', raw=True, auth=False)
             assert headers['Content-Type'] == 'text/plain; charset=utf-8; version=0.0.4'
             assert 'chat_sse_events_sent_total{' in metrics and 'Chat.Sse"} 1' in metrics
+            assert 'http_route="notifications/stream",http_request_method="GET",http_response_status_code="200"} 1\n' in metrics
             print('PASS durable pointers without text, .NET IDs, SSE replay, unknown cursor and metrics', flush=True)
             aid = guid()
             for _ in range(2):
@@ -270,6 +271,9 @@ def exercise(s):
         finally:
             s.sql(f'GRANT INSERT ON {EVENTS} TO messages_app')
         print('PASS denied event insert: 500, correlation header, no publication', flush=True)
+        metrics = s.call('/metrics', raw=True, auth=False)[1]
+        assert 'http_route="messages/send",http_request_method="POST",http_response_status_code="500"} 1\n' in metrics
+        assert failing['correlationToken'] not in metrics and s.token not in metrics
         cursor = s.call(CURSOR)
     # Simulate lost projections and an interrupted append, not lost source events.
     s.sql(f'TRUNCATE {VIEWS}, "ReadModel"."inbox"; DELETE FROM {JOURNAL} WHERE "Id"=\'{expected}\'')

@@ -8,28 +8,30 @@ use std::time::{Duration, Instant};
 struct Slot<'a>(&'a AtomicUsize);
 impl Drop for Slot<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); } }
 
-fn fail(socket: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
-    write!(socket, "HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, body.len(), body)
-}
-
-pub fn serve(app: &App, req: Request, socket: &mut TcpStream) -> io::Result<()> {
+pub fn serve(app: &App, req: Request, socket: &mut TcpStream, observe: &dyn Fn(u16)) -> io::Result<()> {
+    let mut fail = |status: u16, body: &str| {
+        observe(status);
+        write!(socket, "HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status, super::http::reason(status), body.len(), body)
+    };
     let Some(product) = req.query.get("product").filter(|p| !p.trim().is_empty()) else {
-        return fail(socket, "400 Bad Request", "product: обязателен");
+        return fail(400, "product: обязателен");
     };
     // A cross-product read verdict is not a subscription grant.
     if !req.principal.as_ref().is_some_and(|p| p.may_subscribe(product)) {
-        return fail(socket, "403 Forbidden", "");
+        return fail(403, "");
     }
     let active = app.streams.fetch_add(1, Ordering::Relaxed);
     let _slot = Slot(&app.streams);
-    if active >= 16 { return fail(socket, "503 Service Unavailable", "busy"); }
+    if active >= 16 { return fail(503, "busy"); }
     let cursor = req.last_event_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
-    let Ok(mut db) = app.stores.reader() else { return fail(socket, "503 Service Unavailable", "offline"); };
+    let Ok(mut db) = app.stores.reader() else { return fail(503, "offline"); };
     let mut position = match notifications::start(&mut db, cursor) {
-        Err(_) => return fail(socket, "503 Service Unavailable", "offline"),
-        Ok(None) => return fail(socket, "400 Bad Request", &format!("Last-Event-ID не найден в durable integration log: {}", cursor.unwrap_or_default())),
+        Err(_) => return fail(503, "offline"),
+        Ok(None) => return fail(400, &format!("Last-Event-ID не найден в durable integration log: {}", cursor.unwrap_or_default())),
         Ok(Some(pos)) => pos,
     };
+    observe(200);
     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\n\r\n")?;
     let mut sent = Instant::now();
     loop {

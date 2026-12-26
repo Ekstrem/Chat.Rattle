@@ -28,7 +28,7 @@ rattle_test(
 rattle_library(
     name = "messages_http",
     root = "http.rt",
-    srcs = ["http.rt"],
+    srcs = ["http.rt", "metrics.rt"],
     deps = ["@rattle//library/std"],
 )
 

@@ -70,7 +70,7 @@ fn run() -> Result<(), &'static str> {
     println!("Messages Budget http://{} replayed={}", listener.local_addr().map_err(|_| "address")?, replayed);
     io::stdout().flush().map_err(|_| "stdout")?;
     http::serve(listener, move |token| security.identify(token), move |req| routes::handle(&app, req),
-        move |req, socket| stream::serve(&notifications, req, socket)).map_err(|_| "HTTP listener failed")
+        move |req, socket, observe| stream::serve(&notifications, req, socket, observe)).map_err(|_| "HTTP listener failed")
 }
 
 fn main() {

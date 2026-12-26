@@ -233,6 +233,15 @@ def exercise_secure(s):
             assert [m['messageId'] for m in inbox['messages']] == [sent['messageId']]
             assert call(CURSOR, token=service)['lastReadAt'] == inbox['readUpTo']
             print('PASS scoped recent, can-read revoke, service cursor only, empty foreign SSE 403', flush=True)
+            alias = _jwt(key, dict(claims, product='Gamma', role='@Ops'))
+            endpoint = '/messages/inbox?product=Gamma&role=%40'
+            first = call(endpoint + 'Ops', token=alias)
+            assert [m['messageId'] for m in first['messages']] == [sent['messageId']]
+            again = call(endpoint + 'ops', token=alias)
+            assert again['messages'] == [] and again['role'] == '@Ops' and again['since'] == first['readUpTo']
+            marker = call(endpoint.replace('inbox', 'read-cursor') + 'OPS', token=alias)
+            assert marker == dict(product='Gamma', role='@Ops', lastReadAt=first['readUpTo'])
+            print('PASS one signed role, one inbox cursor regardless of URL casing', flush=True)
 
             same_role = _jwt(key, dict(claims, product='Beta'))
             foreign = (write, 'Beta', '@BE', '@Ops@Beta')
@@ -270,3 +279,30 @@ def exercise_secure(s):
             call(target, status=403)
             totals(4, 4, 2)
             print('PASS invalid and unavailable verdicts fail closed, no extra events or publication', flush=True)
+
+            call('/metrics/', status=401, token=None)
+            call('/unregistered/' + correlation, status=404)
+            headers, metrics = s.call('/metrics', raw=True, auth=False)
+            assert headers['Content-Type'] == 'text/plain; charset=utf-8; version=0.0.4'
+            assert '# TYPE http_server_request_duration_seconds histogram\n' in metrics
+            assert not any(v in metrics for v in (key, machine, user, recipient, service, s.token, correlation,
+                                                  sent['messageId'], 'Alpha', 'Beta', 'not-a-uuid', 'unregistered', msg['text']))
+            for route, verb, status, expected in (
+                ('messages/send', 'POST', 200, 2), ('messages/send', 'POST', 409, 1),
+                ('messages/{id}/attachments', 'POST', 404, 1), ('messages/recent', 'GET', 401, None),
+                ('notifications/stream', 'GET', 401, 1), ('notifications/stream', 'GET', 403, 1),
+            ):
+                labels = f'http_route="{route}",http_request_method="{verb}",http_response_status_code="{status}"'
+                prefix = 'http_server_request_duration_seconds_'
+                def values(name):
+                    return [line for line in metrics.splitlines() if line.startswith(prefix + name + '{' + labels)]
+                count, = values('count')
+                n = int(count.split()[-1])
+                assert n > 0 and (expected is None or n == expected), (route, verb, status, n)
+                total, = values('sum')
+                assert float(total.split()[-1]) >= 0
+                buckets = values('bucket')
+                numbers = [int(line.split()[-1]) for line in buckets]
+                assert len(numbers) == 15 and sorted(numbers) == numbers and numbers[-1] == n
+                assert all(f'le="{bound}"' in buckets[i] for i, bound in [(5, '0.1'), (7, '0.5'), (14, '+Inf')])
+            print('PASS anonymous loopback metrics: fixed route templates, early 401, SSE headers, cumulative buckets, no request data', flush=True)

@@ -191,6 +191,26 @@ def compare(s, args):
             counts(name, 3, 1)
         print('MATCH normalized search, revoke on same JWT and correlation token, unchanged event and pointer counts', flush=True)
 
+        for name, port in hosts.items():
+            conn = http.client.HTTPConnection(LOOP, port, timeout=8)
+            try:
+                conn.request('GET', '/metrics')
+                res = conn.getresponse()
+                assert res.status == 200 and res.getheader('Content-Type').startswith('text/plain'), name
+                text = res.read().decode('utf-8')
+            finally:
+                conn.close()
+            assert not any(item in text for item in (key, machine, author, reader, msg['correlationToken'], msg['text']))
+            assert any(line.startswith('chat_service_info{') and 'service="chat-messages"' in line for line in text.splitlines())
+            samples = [line for line in text.splitlines() if line.startswith('http_server_request_duration_seconds_')
+                       and 'http_route="messages/send"' in line and 'http_request_method="POST"' in line
+                       and 'http_response_status_code="200"' in line]
+            count, = [line for line in samples if '_count{' in line]
+            assert float(count.split('} ')[1].split()[0]) == 2, name
+            for bound in ('0.1', '0.5'):
+                assert any('_bucket{' in line and f'le="{bound}"' in line for line in samples), (name, bound)
+            print(f'MATCH {name}: public metrics, service identity, send 200 count and dashboard buckets', flush=True)
+
         # Stop our writer, then import *only* the original domain events, without
         # parsing, repairing or rewriting the JSONB. No projections are copied.
         app.close()

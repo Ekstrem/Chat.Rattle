@@ -1,0 +1,112 @@
+//! Prometheus 0.0.4. Series keys are fixed templates, method classes and
+//! response codes. No request strings, headers or IDs survive classification.
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+const NAME: &str = "http_server_request_duration_seconds";
+const BOUNDS_MS: [u64; 14] = [5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000];
+const LE: [&str; 14] = ["0.005", "0.01", "0.025", "0.05", "0.075", "0.1", "0.25", "0.5", "0.75", "1", "2.5", "5", "7.5", "10"];
+
+pub(super) type Label = (&'static str, &'static str);
+
+pub(super) fn matched(method: &str, path: &str) -> Option<Label> {
+    let route = match path {
+        "/messages/send" => "messages/send",
+        "/messages/inbox" => "messages/inbox",
+        "/messages/read-cursor" => "messages/read-cursor",
+        "/messages/recent" => "messages/recent",
+        "/messages/search" => "messages/search",
+        "/messages/last-timestamp" => "messages/last-timestamp",
+        "/notifications/stream" => "notifications/stream",
+        "/metrics" => "metrics",
+        "/hc" => "hc",
+        "/health" => "health",
+        _ => {
+            let (id, action) = path.strip_prefix("/messages/")?.split_once('/')?;
+            if id.is_empty() { return None; }
+            match action {
+                "attachments" => "messages/{id}/attachments",
+                "read" => "messages/{id}/read",
+                _ => return None,
+            }
+        }
+    };
+    let verb = match method {
+        "GET" => "GET", "POST" => "POST", "PUT" => "PUT", "DELETE" => "DELETE",
+        "HEAD" => "HEAD", "OPTIONS" => "OPTIONS", "PATCH" => "PATCH", "CONNECT" => "CONNECT",
+        "TRACE" => "TRACE", _ => "_OTHER",
+    };
+    Some((route, verb))
+}
+
+#[derive(Clone, Default)]
+struct Histogram {
+    buckets: [u64; 14],
+    count: u64,
+    nanos: u128,
+}
+
+#[derive(Default)]
+pub(super) struct Metrics(Mutex<BTreeMap<(Label, u16), Histogram>>);
+
+impl Metrics {
+    pub(super) fn observe(&self, label: Option<Label>, status: u16, elapsed: Duration) {
+        let Some(key) = label else { return; };
+        let Ok(mut series) = self.0.lock() else { return; };
+        let h = series.entry((key, status)).or_default();
+        h.count = h.count.saturating_add(1);
+        h.nanos = h.nanos.saturating_add(elapsed.as_nanos());
+        for (i, ms) in BOUNDS_MS.iter().enumerate() {
+            if elapsed <= Duration::from_millis(*ms) { h.buckets[i] = h.buckets[i].saturating_add(1); }
+        }
+    }
+
+    pub(super) fn append(&self, out: &mut String) {
+        let snapshot = match self.0.lock() { Ok(map) => map.clone(), Err(_) => return };
+        out.push_str(&format!("# HELP {NAME} Seconds from matched request to response headers.\n# TYPE {NAME} histogram\n"));
+        for (((route, verb), status), h) in snapshot {
+            let labels = format!("http_route=\"{route}\",http_request_method=\"{verb}\",http_response_status_code=\"{status}\"");
+            for (bound, count) in LE.iter().zip(h.buckets.iter()) {
+                out.push_str(&format!("{NAME}_bucket{{{labels},le=\"{bound}\"}} {count}\n"));
+            }
+            out.push_str(&format!("{NAME}_bucket{{{labels},le=\"+Inf\"}} {}\n", h.count));
+            out.push_str(&format!("{NAME}_sum{{{labels}}} {}.{:09}\n", h.nanos / 1_000_000_000, h.nanos % 1_000_000_000));
+            out.push_str(&format!("{NAME}_count{{{labels}}} {}\n", h.count));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_includes_exact_boundaries_and_overflow() {
+        let metrics = Metrics::default();
+        for ms in [100, 101, 500, 10001] {
+            metrics.observe(matched("POST", "/messages/send"), 200, Duration::from_millis(ms));
+        }
+        let mut out = String::new();
+        metrics.append(&mut out);
+        assert!(out.contains("le=\"0.1\"} 1\n") && out.contains("le=\"0.5\"} 3\n"));
+        assert!(out.contains("le=\"10\"} 3\n") && out.contains("le=\"+Inf\"} 4\n"));
+        assert!(out.contains("} 10.702000000\n") && out.ends_with("} 4\n"));
+    }
+
+    #[test]
+    fn paths_and_methods_cannot_inject_or_multiply_series() {
+        let metrics = Metrics::default();
+        for suffix in ["abc", "def", "ghi"] {
+            metrics.observe(matched(suffix, &format!("/messages/{suffix}/read")), 404, Duration::from_millis(1));
+        }
+        for path in ["/not-matched", "/messages//read", "/messages/a/b/read", "/messages/id/read/"] {
+            assert!(matched("GET", path).is_none());
+        }
+        let mut out = String::new();
+        metrics.append(&mut out);
+        assert_eq!(out.matches("_count{").count(), 1);
+        assert!(out.contains("http_route=\"messages/{id}/read\",http_request_method=\"_OTHER\""));
+        assert!(out.ends_with("} 3\n") && !out.contains("abc"));
+    }
+}
