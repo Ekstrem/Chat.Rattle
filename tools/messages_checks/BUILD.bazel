@@ -1,0 +1,45 @@
+load("@rattle//bazel:rules.bzl", "rattle_test")
+
+# The generated harnesses have external @rattle roots, including hosted C
+# binaries. Keep them separate from the eight src packages; the test sources
+# and each library's .tests companion still belong to the owning package.
+rattle_test(
+    name = "domain_test",
+    crate = "//src/Messages.Domain.Tests:messages_domain_tests",
+    testonly = True,
+    proved = False,
+    size = "small",
+)
+
+rattle_test(
+    name = "integration_test",
+    crate = "//src/Messages.IntegrationTests:messages_integration_tests",
+    testonly = True,
+    proved = False,
+    size = "small",
+)
+
+rattle_test(
+    name = "http_test",
+    crate = "//src/Messages.Api:messages_http",
+    proved = False,
+    size = "small",
+)
+
+rattle_test(
+    name = "jwt_test",
+    crate = "//src/Messages.Api:messages_jwt",
+    cc_deps = [],
+    foreign_stack = 1048576,
+    proved = False,
+    size = "small",
+)
+
+rattle_test(
+    name = "access_test",
+    crate = "//src/Messages.Storage:messages_storage",
+    cc_deps = [],
+    foreign_stack = 1048576,
+    proved = False,
+    size = "small",
+)

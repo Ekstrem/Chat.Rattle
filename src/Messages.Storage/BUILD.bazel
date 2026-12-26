@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "messages_codec",
@@ -19,14 +19,5 @@ rattle_library(
         "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
         "//postgres:dtf_postgres", "//src/Messages.Domain:messages_domain", ":messages_codec",
     ],
-    visibility = ["//src:__subpackages__"],
-)
-
-rattle_test(
-    name = "access_test",
-    crate = ":messages_storage",
-    cc_deps = [],
-    foreign_stack = 1048576,
-    proved = False,
-    size = "small",
+    visibility = ["//src:__subpackages__", "//tools/messages_checks:__pkg__"],
 )

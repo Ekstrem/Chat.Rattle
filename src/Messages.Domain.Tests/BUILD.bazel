@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "messages_domain_tests",
@@ -9,12 +9,4 @@ rattle_library(
         "//src/Messages.Storage:messages_codec", "//src/Messages.Domain:messages_domain",
     ],
     testonly = True,
-)
-
-rattle_test(
-    name = "domain_test",
-    crate = ":messages_domain_tests",
-    testonly = True,
-    proved = False,
-    size = "small",
 )

@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "messages_integration_tests",
@@ -10,12 +10,4 @@ rattle_library(
         "//src/Messages.InternalContracts:messages_internal_contracts",
     ],
     testonly = True,
-)
-
-rattle_test(
-    name = "integration_test",
-    crate = ":messages_integration_tests",
-    testonly = True,
-    proved = False,
-    size = "small",
 )
