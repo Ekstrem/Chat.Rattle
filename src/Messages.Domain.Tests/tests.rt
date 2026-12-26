@@ -1,6 +1,7 @@
 use dtf_seedworks::{AggregateResult, Command, Context, Guid, Model, Outcome};
+use messages_codec::serializer;
 use messages_domain::{MessageValue, ReadReceipt, Send, add_attachment, invalid_encoding, normalize_legacy,
-    read_message, recipients, send_message, serializer};
+    read_message, recipients, send_message};
 use std::collections::BTreeMap;
 use dtf_serialization::{guid, json::{self, Json}};
 
@@ -20,8 +21,8 @@ fn input() -> Send {
     }
 }
 
-fn send(input: &Send) -> AggregateResult<MessageValue> {
-    send_message(&Model::empty(ID), &command("SendMessage", 100), input)
+fn send_params() -> (Model<MessageValue>, Command) {
+    (Model::empty(ID), command("SendMessage", 100))
 }
 
 fn rejected(result: &AggregateResult<MessageValue>, reason: &str) {
@@ -32,11 +33,12 @@ fn rejected(result: &AggregateResult<MessageValue>, reason: &str) {
 
 #[test]
 fn send_preserves_metadata_and_emits_all_seven_values() {
+    let (empty, cmd) = send_params();
     let mut message = input();
     message.attachments = vec![[3; 16], [2; 16], [3; 16]];
     message.reply_to = Some([5; 16]);
     message.extended_fields.insert("MiXeD".into(), "#чат\n\"ok\"".into());
-    let result = send(&message);
+    let result = send_message(&empty, &cmd, &message);
     assert_eq!(result.outcome(), Outcome::Success);
     assert_eq!(result.before(), &Model::empty(ID));
     let event = result.event().unwrap();
@@ -55,9 +57,10 @@ fn send_preserves_metadata_and_emits_all_seven_values() {
 
 #[test]
 fn send_rejects_missing_author_and_duplicate_creation() {
-    rejected(&send(&Send { product: " ".into(), ..input() }), "product");
-    rejected(&send(&Send { role: "\t".into(), ..input() }), "product/role");
-    let first = send(&input());
+    let (empty, cmd) = send_params();
+    rejected(&send_message(&empty, &cmd, &Send { product: " ".into(), ..input() }), "product");
+    rejected(&send_message(&empty, &cmd, &Send { role: "\t".into(), ..input() }), "product/role");
+    let first = send_message(&empty, &cmd, &input());
     let second = send_message(first.candidate(), &command("SendMessage", 200), &input());
     rejected(&second, "message: сообщение уже создано");
     assert_eq!(second.before(), first.candidate());
@@ -65,28 +68,32 @@ fn send_rejects_missing_author_and_duplicate_creation() {
 
 #[test]
 fn no_unrepresentable_sender_address_or_jsonb_value_is_committed() {
+    let (empty, cmd) = send_params();
     let wide = "я".repeat(65);
-    rejected(&send(&Send { role: wide.clone(), ..input() }), "product/role");
-    rejected(&send(&Send { to: format!("@DO@{wide}"), ..input() }), "to:");
-    rejected(&send(&Send { to: "@D\0O".into(), ..input() }), "to:");
+    rejected(&send_message(&empty, &cmd, &Send { role: wide.clone(), ..input() }), "product/role");
+    rejected(&send_message(&empty, &cmd, &Send { to: format!("@DO@{wide}"), ..input() }), "to:");
+    rejected(&send_message(&empty, &cmd, &Send { to: "@D\0O".into(), ..input() }), "to:");
     let mut invalid = input();
     invalid.extended_fields.insert("value".into(), "x\0y".into());
-    rejected(&send(&invalid), "extendedFields");
-    assert_eq!(send(&Send {role: "я".repeat(64), ..input()}).outcome(), Outcome::Success);
+    rejected(&send_message(&empty, &cmd, &invalid), "extendedFields");
+    let valid = Send { role: "я".repeat(64), ..input() };
+    assert_eq!(send_message(&empty, &cmd, &valid).outcome(), Outcome::Success);
 }
 
 #[test]
 fn send_enforces_utf8_byte_limit_controls_and_bom() {
+    let (empty, cmd) = send_params();
     for bad in ["", " \t\r\n", "\u{feff}hi", "hi\u{fffd}", "a\0b", "x\u{85}", "x\u{7f}"] {
-        rejected(&send(&Send { text: bad.into(), ..input() }), "text:");
+        rejected(&send_message(&empty, &cmd, &Send { text: bad.into(), ..input() }), "text:");
     }
     for unit in ["a", "ё", "😀"] {
         let text = unit.repeat(32768 / unit.len());
-        assert_eq!(send(&Send { text: text.clone(), ..input() }).outcome(), Outcome::Success);
-        rejected(&send(&Send { text: text + "x", ..input() }), "32768");
+        let valid = Send { text: text.clone(), ..input() };
+        assert_eq!(send_message(&empty, &cmd, &valid).outcome(), Outcome::Success);
+        rejected(&send_message(&empty, &cmd, &Send { text: text + "x", ..input() }), "32768");
     }
     let text = "Привет\tмир\r\n😀\u{feff}";
-    let result = send(&Send { text: text.into(), ..input() });
+    let result = send_message(&empty, &cmd, &Send { text: text.into(), ..input() });
     assert_eq!(result.event().unwrap().changes()["Text"], Some(MessageValue::Text(text.into())));
     assert_eq!(invalid_encoding("\u{fffd}\0"), Some("text: невалидный UTF-8 (обнаружен U+FFFD)"));
     assert_eq!(invalid_encoding("\u{85}"), Some("text: управляющие символы запрещены (кроме \\n, \\r, \\t)"));
@@ -95,6 +102,7 @@ fn send_enforces_utf8_byte_limit_controls_and_bom() {
 
 #[test]
 fn send_rejects_recognizable_secrets_without_echoing_text() {
+    let (empty, cmd) = send_params();
     let mut samples = vec![
         format!("ghp_{}", "a".repeat(36)),
         format!("github_pat_{}", "a_".repeat(11)),
@@ -105,7 +113,7 @@ fn send_rejects_recognizable_secrets_without_echoing_text() {
         samples.push(format!("-----BEGIN {kind} PRIVATE KEY-----"));
     }
     for sample in samples {
-        let result = send(&Send { text: format!("пример: ({sample})"), ..input() });
+        let result = send_message(&empty, &cmd, &Send { text: format!("пример: ({sample})"), ..input() });
         rejected(&result, "обнаружен секрет");
         assert!(!result.reasons().join(" ").contains(&sample));
         assert!(result.changes().is_empty());
@@ -114,6 +122,7 @@ fn send_rejects_recognizable_secrets_without_echoing_text() {
 
 #[test]
 fn send_allows_keywords_short_samples_and_non_boundaries() {
+    let (empty, cmd) = send_params();
     for text in [
         "api_key=none password=example token=learning secret=sample".into(),
         format!("ghp_{}", "a".repeat(35)),
@@ -122,7 +131,7 @@ fn send_allows_keywords_short_samples_and_non_boundaries() {
         format!("AKIA{}", "A".repeat(17)),
         format!("eyJ{}.{}.{}", "a".repeat(10), "b".repeat(19), "c".repeat(20)),
     ] {
-        assert_eq!(send(&Send { text, ..input() }).outcome(), Outcome::Success);
+        assert_eq!(send_message(&empty, &cmd, &Send { text, ..input() }).outcome(), Outcome::Success);
     }
 }
 
@@ -133,26 +142,28 @@ fn recipients_preserve_first_spelling_and_scope_broadcast_to_one_product() {
         ("Chat".into(), "@do".into()), ("XDiary".into(), "@DO".into()), ("other".into(), "ALL".into()),
     ]);
     assert_eq!(recipients("ALL + ALL@XDiary", "Chat").unwrap().len(), 2);
+    let (empty, cmd) = send_params();
     for to in ["", "+ +", "DO", "@", "@@P", "@DO@", "@DO@P@Q", "@D O", "ALL@", "ALL@@P",
                "all@Chat + @DO", "@DO + ALL@chat", "@A@XDiary + ALL@xdiary"] {
-        rejected(&send(&Send { to: to.into(), ..input() }), "to:");
+        rejected(&send_message(&empty, &cmd, &Send { to: to.into(), ..input() }), "to:");
     }
 }
 
 #[test]
 fn missing_message_and_nil_attachment_never_publish() {
-    let old = Model::empty(ID);
+    let (old, send_cmd) = send_params();
     let add = command("AddAttachment", 200);
     for result in [add_attachment(&old, &add, [8; 16]), read_message(&old, &command("ReadMessage", 200), "@DO")] {
         rejected(&result, "message: сообщение не найдено");
     }
-    let first = send(&input());
+    let first = send_message(&old, &send_cmd, &input());
     rejected(&add_attachment(first.candidate(), &add, [0; 16]), "attachmentId:");
 }
 
 #[test]
 fn read_requires_single_concrete_reader_but_not_membership() {
-    let sent = send(&input());
+    let (empty, send_cmd) = send_params();
+    let sent = send_message(&empty, &send_cmd, &input());
     let cmd = command("ReadMessage", 200);
     for invalid in [" ", "ALL", "all@Chat", "@DO + @LM", "@DO@"] {
         assert!(read_message(sent.candidate(), &cmd, invalid).event().is_none());
@@ -170,7 +181,8 @@ fn read_requires_single_concrete_reader_but_not_membership() {
 
 #[test]
 fn version_collisions_warn_and_overflow_blocks_publication() {
-    let sent = send(&input());
+    let (empty, send_cmd) = send_params();
+    let sent = send_message(&empty, &send_cmd, &input());
     let cmd = command("AddAttachment", 100);
     let added = add_attachment(sent.candidate(), &cmd, [4; 16]);
     assert_eq!(added.outcome(), Outcome::WithWarnings);
@@ -189,7 +201,8 @@ fn version_collisions_warn_and_overflow_blocks_publication() {
 
 #[test]
 fn replay_of_serialized_deltas_recreates_each_immutable_candidate() {
-    let sent = send(&input());
+    let (empty, cmd) = send_params();
+    let sent = send_message(&empty, &cmd, &input());
     let added = add_attachment(sent.candidate(), &command("AddAttachment", 200), [2; 16]);
     let duplicate = add_attachment(added.candidate(), &command("AddAttachment", 300), [2; 16]);
     let read = read_message(duplicate.candidate(), &command("ReadMessage", 400), "@DO");
@@ -256,7 +269,9 @@ fn legacy_addresses_use_sender_after_rehydration_and_normalize_once() {
         {"key":"ReadReceipts","type":"MessageReceipts","payload":{"items":[{"addressee":"@DO","moment":99}]}}
     ]"#).unwrap();
     assert!(normalize_legacy(&mut values).is_err());
-    values.insert("Root".into(), send(&input()).changes()["Root"].clone());
+    let (empty, cmd) = send_params();
+    let sent = send_message(&empty, &cmd, &input());
+    values.insert("Root".into(), sent.changes()["Root"].clone());
     normalize_legacy(&mut values).unwrap();
     assert_eq!(values["To"], Some(MessageValue::To {
         items: vec![("Chat".into(), "@DO".into()), ("XDiary".into(), "ALL".into())], to: Vec::new(),

@@ -1,13 +1,17 @@
+#![dialect(Rust)]
+
 //! Chat v1 VO payloads. The SeedWorks serializer owns the envelope and type registry.
-use super::{MessageValue, ReadReceipt};
+use messages_domain::{MessageValue, ReadReceipt};
 use dtf_seedworks::Guid;
 use dtf_serialization::{Codec, Error, Format, Payload, Registry, Serializer, guid, json::Json};
 use std::collections::BTreeMap;
 
-pub struct MessageCodec;
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum MessageKind { Root, Text, To, Attachments, Reply, ExtendedFields, ReadReceipts }
+#[allow(non_snake_case)]
+mod wire {
+    pub mod MessageCodec;
+    pub mod MessageKind;
+}
+pub use wire::{MessageCodec::MessageCodec, MessageKind::MessageKind};
 
 pub fn serializer() -> Serializer<MessageCodec> {
     let mut registry = Registry::new();

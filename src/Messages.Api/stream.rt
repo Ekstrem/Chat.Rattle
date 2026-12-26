@@ -1,4 +1,4 @@
-use super::{App, Request};
+use super::{wait_for_poll, App, Request};
 use messages_storage::notifications;
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -41,7 +41,7 @@ pub fn serve(app: &App, req: Request, socket: &mut TcpStream, observe: &dyn Fn(u
                 socket.write_all(b": heartbeat\n\n")?;
                 sent = Instant::now();
             }
-            std::thread::sleep(Duration::from_millis(250));
+            wait_for_poll(Duration::from_millis(250));
         }
         for (next, id, data) in rows {
             let frame = format!("id: {}\nevent: chat.message-addressed.v1\ndata: {}\n\n", id, data);

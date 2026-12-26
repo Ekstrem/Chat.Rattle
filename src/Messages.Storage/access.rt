@@ -9,15 +9,12 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 16 * 1024;
 
-pub struct Access {
-    address: SocketAddr,
-    machine_token: String,
+#[allow(non_snake_case)]
+mod types {
+    pub mod Access;
+    pub mod Denial;
 }
-
-pub struct Denial {
-    pub reason: String,
-    pub escalation_role: Option<String>,
-}
+pub use types::{Access::Access, Denial::Denial};
 
 fn invalid() -> Denial {
     Denial { reason: "access-control: некорректный вердикт".into(), escalation_role: None }

@@ -5,60 +5,26 @@ use dtf_seedworks::{
     AggregateOperation, AggregateResult, BoundedContext, Check, Command, Context, ContextValue,
     Guid, Model, ValueObject, Values,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-mod codec;
-mod validation;
-
-pub use codec::{MessageCodec, MessageKind, serializer};
-pub use validation::{invalid_encoding, recipients};
-
-pub trait IMessages: BoundedContext {}
-pub enum Chat {}
-impl IMessages for Chat {}
-
-impl BoundedContext for Chat {
-    fn description() -> Context {
-        Context { name: "Chat", microservice_version: 1 }
-    }
+mod abstraction {
+    #[allow(non_snake_case)]
+    pub mod Chat;
+    #[allow(non_snake_case)]
+    pub mod IMessages;
+    #[allow(non_snake_case)]
+    pub mod MessageValue;
+    #[allow(non_snake_case)]
+    pub mod ReadReceipt;
+    #[allow(non_snake_case)]
+    pub mod Send;
 }
+mod specifications;
 
-#[derive(Clone, Debug)]
-pub struct Send {
-    pub product: String,
-    pub role: String,
-    pub to: String,
-    pub text: String,
-    pub attachments: Vec<Guid>,
-    pub reply_to: Option<Guid>,
-    pub extended_fields: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadReceipt {
-    pub product: String,
-    pub role: String,
-    pub moment: i64,
-    pub addressee: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MessageValue {
-    Root { product: String, role: String, timestamp: i64 },
-    Text(String),
-    /// Ordered (product, role) pairs. `to` and ReadReceipt.addressee are legacy wire fields.
-    To { items: Vec<(String, String)>, to: Vec<String> },
-    Attachments(Vec<Guid>),
-    Reply(Option<Guid>),
-    ExtendedFields(BTreeMap<String, String>),
-    ReadReceipts(Vec<ReadReceipt>),
-}
-
-impl ValueObject for MessageValue {
-    fn context() -> Context { Chat::description() }
-}
-
-impl ContextValue<Chat> for MessageValue {}
+pub use abstraction::{
+    Chat::Chat, IMessages::IMessages, MessageValue::MessageValue, ReadReceipt::ReadReceipt, Send::Send,
+};
+pub use specifications::{invalid_encoding, recipients};
 
 /// Apply to the cumulative VO map, not an isolated delta: old addresses lack Root.product.
 pub fn normalize_legacy(values: &mut Values<MessageValue>) -> Result<(), String> {
@@ -96,18 +62,52 @@ fn existing(old: &Model<MessageValue>, _: &Model<MessageValue>) -> Check {
     if exists(old) { Check::Pass } else { Check::Block("message: сообщение не найдено".into()) }
 }
 
+fn not_created(old: &Model<MessageValue>, _: &Model<MessageValue>) -> Check {
+    if exists(old) { Check::Block("message: сообщение уже создано".into()) } else { Check::Pass }
+}
+
 fn author(_: &Model<MessageValue>, next: &Model<MessageValue>) -> Check {
     match value(next, "Root") {
-        Some(MessageValue::Root { product, role, .. }) if validation::label(product) && validation::label(role) => Check::Pass,
+        Some(MessageValue::Root { product, role, .. })
+            if specifications::label(product) && specifications::label(role) => Check::Pass,
         _ => Check::Block("product/role: нужны непустые имена до 64 символов без управляющих символов".into()),
     }
 }
 
-// VO construction failed: never put rejected text (in particular a secret) in the delta.
-fn reject(old: &Model<MessageValue>, reason: &str) -> AggregateResult<MessageValue> {
-    AggregateOperation::commit(old, old)
-        .validate_command(&|_, _| Check::Block(reason.to_owned()))
-        .without_state_assertions()
+// Command-only values never enter the seven persisted MessageValue variants.
+#[derive(Clone, PartialEq)]
+struct InvalidInput(String);
+
+impl ValueObject for InvalidInput {
+    fn context() -> Context { Chat::description() }
+}
+
+impl ContextValue<Chat> for InvalidInput {}
+
+impl InvalidInput {
+    pub fn create_instance(reason: String) -> Self { Self(reason) }
+    fn check(&self) -> Check { Check::Block(self.0.clone()) }
+}
+
+#[derive(Clone, PartialEq)]
+struct AttachmentId(Guid);
+
+impl ValueObject for AttachmentId {
+    fn context() -> Context { Chat::description() }
+}
+
+impl ContextValue<Chat> for AttachmentId {}
+
+impl AttachmentId {
+    pub fn create_instance(id: Guid) -> Self { Self(id) }
+
+    fn check(&self) -> Check {
+        if self.0 == [0; 16] {
+            Check::Block("attachmentId: идентификатор вложения обязателен".into())
+        } else {
+            Check::Pass
+        }
+    }
 }
 
 fn candidate(old: &Model<MessageValue>, cmd: &Command) -> Model<MessageValue> {
@@ -118,55 +118,77 @@ fn candidate(old: &Model<MessageValue>, cmd: &Command) -> Model<MessageValue> {
     old.candidate(command)
 }
 
-fn version_requested(requested: i64, old: &Model<MessageValue>, next: &Model<MessageValue>) -> Check {
-    let version = next.command().version;
-    if requested <= 0 {
-        Check::Block("version: требуется положительная метка времени".into())
-    } else if version <= old.command().version {
-        Check::Block("version: достигнут максимум DTF Version, previous+1 невозможен".into())
-    } else if version != requested {
-        Check::Warn(format!(
-            "version: входная метка {requested} не монотонна; использована {version} (previous+1)"
-        ))
-    } else {
-        Check::Pass
+#[derive(Clone, PartialEq)]
+struct RequestedVersion(i64);
+
+impl ValueObject for RequestedVersion {
+    fn context() -> Context { Chat::description() }
+}
+
+impl ContextValue<Chat> for RequestedVersion {}
+
+impl RequestedVersion {
+    pub fn create_instance(version: i64) -> Self { Self(version) }
+
+    fn check(&self, old: &Model<MessageValue>, next: &Model<MessageValue>) -> Check {
+        let requested = self.0;
+        let version = next.command().version;
+        if requested <= 0 {
+            Check::Block("version: требуется положительная метка времени".into())
+        } else if version <= old.command().version {
+            Check::Block("version: достигнут максимум DTF Version, previous+1 невозможен".into())
+        } else if version != requested {
+            Check::Warn(format!(
+                "version: входная метка {requested} не монотонна; использована {version} (previous+1)"
+            ))
+        } else {
+            Check::Pass
+        }
     }
 }
 
-pub fn send_message(
+fn prepare_send(
     old: &Model<MessageValue>, cmd: &Command, input: &Send,
-) -> AggregateResult<MessageValue> {
-    if let Err(reason) = validation::message_text(&input.text) {
-        return reject(old, reason);
-    }
+) -> Result<Model<MessageValue>, String> {
+    specifications::message_text(&input.text)?;
     if input.extended_fields.iter().any(|(key, value)| key.contains('\0') || value.contains('\0')) {
-        return reject(old, "extendedFields: недопустимый символ U+0000");
+        return Err("extendedFields: недопустимый символ U+0000".into());
     }
-    let items = match recipients(&input.to, &input.product) {
-        Ok(items) => items,
-        Err(reason) => return reject(old, &reason),
-    };
+    let items = recipients(&input.to, &input.product)?;
     let mut seen = BTreeSet::new();
     let ids = input.attachments.iter().copied().filter(|id| seen.insert(*id)).collect();
     let next = candidate(old, cmd);
     let root = MessageValue::Root {
         product: input.product.clone(), role: input.role.clone(), timestamp: next.command().version,
     };
-    let next = next
+    Ok(next
         .with("Root", Some(root))
         .with("Text", Some(MessageValue::Text(input.text.clone())))
         .with("To", Some(MessageValue::To { items, to: Vec::new() }))
         .with("Attachments", Some(MessageValue::Attachments(ids)))
         .with("Reply", Some(MessageValue::Reply(input.reply_to)))
         .with("ExtendedFields", Some(MessageValue::ExtendedFields(input.extended_fields.clone())))
-        .with("ReadReceipts", Some(MessageValue::ReadReceipts(Vec::new())));
+        .with("ReadReceipts", Some(MessageValue::ReadReceipts(Vec::new()))))
+}
 
+pub fn send_message(
+    old: &Model<MessageValue>, cmd: &Command, input: &Send,
+) -> AggregateResult<MessageValue> {
+    let next = match prepare_send(old, cmd, input) {
+        Ok(next) => next,
+        Err(reason) => {
+            // Even rejected decisions retain a candidate and delta. Never include a rejected secret.
+            let invalid: InvalidInput = InvalidInput::create_instance(reason);
+            return AggregateOperation::commit(old, old)
+                .validate_command(&|_, _| invalid.check())
+                .without_state_assertions();
+        }
+    };
+    let requested: RequestedVersion = RequestedVersion::create_instance(cmd.version);
     AggregateOperation::commit(old, &next)
         .validate_command(&author)
-        .validate_command(&|before, _| {
-            if exists(before) { Check::Block("message: сообщение уже создано".into()) } else { Check::Pass }
-        })
-        .validate_command(&|before, after| version_requested(cmd.version, before, after))
+        .validate_command(&not_created)
+        .validate_command(&|before, after| requested.check(before, after))
         .without_state_assertions()
 }
 
@@ -176,42 +198,37 @@ pub fn add_attachment(
     let mut items = match value(old, "Attachments") {
         Some(MessageValue::Attachments(ids)) => ids.clone(),
         None => Vec::new(),
-        _ => return reject(old, "attachments: некорректное состояние сообщения"),
+        _ => return AggregateOperation::commit(old, old)
+            .validate_command(&|_, _| Check::Block("attachments: некорректное состояние сообщения".into()))
+            .without_state_assertions(),
     };
     if !items.contains(&attachment_id) { items.push(attachment_id); }
     let next = candidate(old, cmd).with("Attachments", Some(MessageValue::Attachments(items)));
+    let attachment: AttachmentId = AttachmentId::create_instance(attachment_id);
+    let requested: RequestedVersion = RequestedVersion::create_instance(cmd.version);
     AggregateOperation::commit(old, &next)
         .validate_command(&existing)
-        .validate_command(&|_, _| {
-            if attachment_id == [0; 16] {
-                Check::Block("attachmentId: идентификатор вложения обязателен".into())
-            } else {
-                Check::Pass
-            }
-        })
-        .validate_command(&|before, after| version_requested(cmd.version, before, after))
+        .validate_command(&|_, _| attachment.check())
+        .validate_command(&|before, after| requested.check(before, after))
         .without_state_assertions()
 }
 
-pub fn read_message(
+fn prepare_read(
     old: &Model<MessageValue>, cmd: &Command, addressee: &str,
-) -> AggregateResult<MessageValue> {
+) -> Result<Model<MessageValue>, String> {
     let sender = match value(old, "Root") {
         Some(MessageValue::Root { product, .. }) => product,
-        _ => return reject(old, "message: сообщение не найдено"),
+        _ => return Err("message: сообщение не найдено".into()),
     };
-    let readers = match recipients(addressee, sender) {
-        Ok(items) => items,
-        Err(reason) => return reject(old, &reason),
-    };
+    let readers = recipients(addressee, sender)?;
     let (product, role) = match readers.as_slice() {
         [(product, role)] if role != "ALL" => (product, role),
-        _ => return reject(old, "addressee: требуется один конкретный адресат @role[@product]"),
+        _ => return Err("addressee: требуется один конкретный адресат @role[@product]".into()),
     };
     let mut receipts = match value(old, "ReadReceipts") {
         Some(MessageValue::ReadReceipts(items)) => items.clone(),
         None => Vec::new(),
-        _ => return reject(old, "readReceipts: некорректное состояние сообщения"),
+        _ => return Err("readReceipts: некорректное состояние сообщения".into()),
     };
     receipts.retain(|receipt| {
         let (p, r) = if receipt.product.trim().is_empty() && !receipt.addressee.trim().is_empty() {
@@ -226,9 +243,24 @@ pub fn read_message(
         product: product.clone(), role: role.clone(), moment: next.command().version,
         addressee: String::new(),
     });
-    let next = next.with("ReadReceipts", Some(MessageValue::ReadReceipts(receipts)));
+    Ok(next.with("ReadReceipts", Some(MessageValue::ReadReceipts(receipts))))
+}
+
+pub fn read_message(
+    old: &Model<MessageValue>, cmd: &Command, addressee: &str,
+) -> AggregateResult<MessageValue> {
+    let next = match prepare_read(old, cmd, addressee) {
+        Ok(next) => next,
+        Err(reason) => {
+            let invalid: InvalidInput = InvalidInput::create_instance(reason);
+            return AggregateOperation::commit(old, old)
+                .validate_command(&|_, _| invalid.check())
+                .without_state_assertions();
+        }
+    };
+    let requested: RequestedVersion = RequestedVersion::create_instance(cmd.version);
     AggregateOperation::commit(old, &next)
         .validate_command(&existing)
-        .validate_command(&|before, after| version_requested(cmd.version, before, after))
+        .validate_command(&|before, after| requested.check(before, after))
         .without_state_assertions()
 }

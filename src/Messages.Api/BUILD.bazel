@@ -11,7 +11,7 @@ cc_library(
 rattle_library(
     name = "messages_jwt",
     root = "jwt.rt",
-    srcs = ["jwt.rt"],
+    srcs = ["jwt.rt", "jwt/Identity.rt", "jwt/Verifier.rt"],
     deps = ["@rattle//library/std", "//serialization:dtf_serialization"],
     cc_deps = [":hs256_adapter"],
 )
@@ -28,7 +28,7 @@ rattle_test(
 rattle_library(
     name = "messages_http",
     root = "http.rt",
-    srcs = ["http.rt", "metrics.rt"],
+    srcs = ["http.rt", "http/Metrics.rt", "http/Request.rt", "http/Response.rt"],
     deps = ["@rattle//library/std"],
 )
 
@@ -42,7 +42,7 @@ rattle_test(
 rattle_binary(
     name = "messages_api",
     root = "main.rt",
-    srcs = ["main.rt", "auth.rt", "routes.rt", "stream.rt"],
+    srcs = ["main.rt", "auth.rt", "auth/Principal.rt", "auth/Security.rt", "routes.rt", "stream.rt"],
     deps = [
         "@rattle//library/std", ":messages_http", ":messages_jwt", "//seedworks:dtf_seedworks", "//eventbus:dtf_eventbus",
         "//serialization:dtf_serialization", "//postgres:dtf_postgres",

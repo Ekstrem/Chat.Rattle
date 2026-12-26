@@ -8,9 +8,9 @@ const NAME: &str = "http_server_request_duration_seconds";
 const BOUNDS_MS: [u64; 14] = [5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000];
 const LE: [&str; 14] = ["0.005", "0.01", "0.025", "0.05", "0.075", "0.1", "0.25", "0.5", "0.75", "1", "2.5", "5", "7.5", "10"];
 
-pub(super) type Label = (&'static str, &'static str);
+pub(crate) type Label = (&'static str, &'static str);
 
-pub(super) fn matched(method: &str, path: &str) -> Option<Label> {
+pub(crate) fn matched(method: &str, path: &str) -> Option<Label> {
     let route = match path {
         "/messages/send" => "messages/send",
         "/messages/inbox" => "messages/inbox",
@@ -48,10 +48,10 @@ struct Histogram {
 }
 
 #[derive(Default)]
-pub(super) struct Metrics(Mutex<BTreeMap<(Label, u16), Histogram>>);
+pub(crate) struct Metrics(Mutex<BTreeMap<(Label, u16), Histogram>>);
 
 impl Metrics {
-    pub(super) fn observe(&self, label: Option<Label>, status: u16, elapsed: Duration) {
+    pub(crate) fn observe(&self, label: Option<Label>, status: u16, elapsed: Duration) {
         let Some(key) = label else { return; };
         let Ok(mut series) = self.0.lock() else { return; };
         let h = series.entry((key, status)).or_default();
@@ -62,7 +62,7 @@ impl Metrics {
         }
     }
 
-    pub(super) fn append(&self, out: &mut String) {
+    pub(crate) fn append(&self, out: &mut String) {
         let snapshot = match self.0.lock() { Ok(map) => map.clone(), Err(_) => return };
         out.push_str(&format!("# HELP {NAME} Seconds from matched request to response headers.\n# TYPE {NAME} histogram\n"));
         for (((route, verb), status), h) in snapshot {

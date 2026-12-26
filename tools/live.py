@@ -68,17 +68,27 @@ class Stand:
 
     @contextlib.contextmanager
     def cluster(self):
+        # Short private path for libpq's Unix socket. Windows preflight has a
+        # separate TCP adapter. psql and the comparison hosts use loopback.
+        with contextlib.ExitStack() as cleanup:
+            self.env['MESSAGES_PG_SOCKET'] = ('/messages-preflight' if os.name == 'nt' else
+                cleanup.enter_context(tempfile.TemporaryDirectory(prefix='messages-pg-', dir='/tmp')))
+            with self._cluster():
+                yield
+
+    @contextlib.contextmanager
+    def _cluster(self):
         data = self.folder / 'data'
         print(output([self.pg / 'initdb', '--version'], self.env), flush=True)
         with tempfile.NamedTemporaryFile(dir=self.folder, delete_on_close=False) as pw:
             pw.write((self.env['PGPASSWORD'] + '\n').encode())
             pw.close()
             output([self.pg / 'initdb', '-D', data, '--no-locale', '-E', 'UTF8', '-U', 'messages_owner',
-                    '--auth-host=scram-sha-256', '--auth-local=reject', '--pwfile=' + pw.name], self.env)
+                    '--auth-host=scram-sha-256', '--auth-local=scram-sha-256', '--pwfile=' + pw.name], self.env)
         ctl = [self.pg / 'pg_ctl', '-D', data, '-w', '-t', '25']
         opts = f'-p {self.port} -h {LOOP} -c log_min_error_statement=panic -c log_statement=none'
         if os.name != 'nt':
-            opts += " -c unix_socket_directories=''"
+            opts += ' -c unix_socket_directories=' + self.env['MESSAGES_PG_SOCKET']
         # Windows pg_ctl hands its standard handles to the postmaster. Waiting
         # for EOF on a captured stdout pipe would wait for cluster shutdown.
         pg_env = {k: v for k, v in self.env.items() if k != 'PGPASSWORD'}

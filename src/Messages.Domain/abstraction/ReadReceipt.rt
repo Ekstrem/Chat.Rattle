@@ -1,0 +1,7 @@
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadReceipt {
+    pub product: String,
+    pub role: String,
+    pub moment: i64,
+    pub addressee: String,
+}

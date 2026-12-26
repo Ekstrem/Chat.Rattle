@@ -20,6 +20,18 @@ def foreign_abi(source, expected=5):
         name, args, result = m.groups()
         if '[u8]' not in args:
             return m[0]
+        if name == 'dtf_pg_open_socket':
+            # The pinned C function is a fail-closed stub on Windows. The
+            # diagnostic uses real loopback libpq with the same validated DSN,
+            # never another host or a retry on authentication failure.
+            wrappers.append('''unsafe fn dtf_pg_open_socket(config: &[u8], _: &[u8], missing: &mut [u8]) -> *mut u8 {
+    missing[0] = 0;
+    let Some(rest) = config.strip_prefix(b"host=/messages-preflight ") else { return std::ptr::null_mut(); };
+    let mut tcp = b"host=127.0.0.1 hostaddr=127.0.0.1 ".to_vec();
+    tcp.extend_from_slice(rest);
+    dtf_pg_open(&tcp)
+}''')
+            return ''
         raw, values = [], []
         for arg in args.split(', '):
             key, ty = arg.split(': ')
@@ -102,20 +114,21 @@ def main():
     for kind in ('lib', 'test'):
         compile_crate('messages_jwt', ROOT / 'src/Messages.Api', 'jwt.rs', 'dtf_serialization', kind)
     for layer, crate, deps in [
-        ('Domain', 'domain', 'dtf_seedworks dtf_serialization'),
+        ('Domain', 'domain', 'dtf_seedworks'),
+        ('Storage', 'codec', 'dtf_seedworks dtf_serialization messages_domain'),
         ('InternalContracts', 'internal_contracts', 'dtf_seedworks'),
         ('DomainServices', 'domain_services', 'dtf_seedworks dtf_eventbus messages_domain messages_internal_contracts'),
         ('Application', 'application', 'dtf_seedworks dtf_eventbus messages_domain messages_domain_services messages_internal_contracts'),
-        ('Storage', 'storage', 'dtf_seedworks dtf_serialization dtf_postgres messages_domain'),
+        ('Storage', 'storage', 'dtf_seedworks dtf_serialization dtf_postgres messages_domain messages_codec'),
         ('Api', 'api', 'dtf_seedworks dtf_eventbus dtf_serialization dtf_postgres messages_http messages_jwt messages_domain messages_internal_contracts messages_application messages_storage'),
-        ('Domain.Tests', 'domain_tests', 'dtf_seedworks dtf_serialization messages_domain'),
+        ('Domain.Tests', 'domain_tests', 'dtf_seedworks dtf_serialization messages_domain messages_codec'),
         ('IntegrationTests', 'integration_tests', 'dtf_seedworks dtf_eventbus dtf_testing messages_domain messages_domain_services messages_internal_contracts'),
     ]:
         folder = ROOT / 'src' / ('Messages.' + layer)
-        source = 'main.rs' if layer == 'Api' else 'lib.rs'
+        source = {'api': 'main.rs', 'codec': 'codec.rs'}.get(crate, 'lib.rs')
         kind = 'test' if layer.endswith('Tests') else ('bin' if layer == 'Api' else 'lib')
         compile_crate('messages_' + crate, folder, source, deps, kind)
-        if layer == 'Storage':
+        if crate == 'storage':
             compile_crate('messages_' + crate, folder, source, deps, 'test')
     print('rustc preflight only:', OUT / 'messages_api.exe', flush=True)
 

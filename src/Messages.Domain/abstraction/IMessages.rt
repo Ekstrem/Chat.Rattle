@@ -1,0 +1,3 @@
+use dtf_seedworks::BoundedContext;
+
+pub trait IMessages: BoundedContext {}

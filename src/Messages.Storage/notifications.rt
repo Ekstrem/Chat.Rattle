@@ -2,7 +2,8 @@
 use dtf_postgres::{Client, Error};
 use dtf_seedworks::{Command, Guid, Values};
 use dtf_serialization::guid;
-use messages_domain::{MessageValue, normalize_legacy, serializer};
+use messages_codec::serializer;
+use messages_domain::{MessageValue, normalize_legacy};
 
 pub fn migrate(db: &mut Client) -> Result<(), Error> {
     db.query(r#"CREATE TABLE IF NOT EXISTS "ReadModel"."integration_events" (

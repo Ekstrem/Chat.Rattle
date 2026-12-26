@@ -7,8 +7,9 @@ mod auth;
 mod routes;
 mod stream;
 
-type Request = http::Request<auth::Principal>;
+type Request = http::Request<Principal>;
 
+use auth::{Principal::Principal, Security::Security};
 use dtf_eventbus::CommandQueue;
 use dtf_postgres::Error;
 use dtf_seedworks::Guid;
@@ -18,7 +19,7 @@ use std::io::{self, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 struct Budget(Stores);
@@ -37,15 +38,27 @@ struct App {
     streams: AtomicUsize,
 }
 
+// Dedicated pollers may wake spuriously. Keep the original deadline so an
+// early wake neither advances the next poll nor restarts the full interval.
+fn wait_for_poll(interval: Duration) {
+    let deadline = Instant::now() + interval;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return; }
+        std::thread::park_timeout(remaining);
+    }
+}
+
 fn run() -> Result<(), &'static str> {
     let mut args = std::env::args().skip(1);
-    let security = auth::Security::load(args.next().as_deref())?;
+    let security = Security::load(args.next().as_deref())?;
     if args.next().is_some() { return Err("expected exactly one Budget profile"); }
     let pg = std::env::var("MESSAGES_PG_PORT").ok().and_then(|v| v.parse::<u16>().ok()).filter(|p| *p >= 1024 && *p != 5432)
         .ok_or("set a dedicated test cluster port")?;
     let port = std::env::var("MESSAGES_HTTP_PORT").unwrap_or_else(|_| "0".into()).parse::<u16>().map_err(|_| "HTTP port")?;
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "bind")?;
-    let dsn = format!("host=127.0.0.1 hostaddr=127.0.0.1 port={} dbname=messages_sandbox user=messages_app connect_timeout=3 options='-c statement_timeout=15000 -c lock_timeout=12000'", pg);
+    let socket = std::env::var("MESSAGES_PG_SOCKET").map_err(|_| "set a private PostgreSQL socket directory")?;
+    let dsn = format!("host={} port={} dbname=messages_sandbox user=messages_app connect_timeout=3", socket, pg);
     let mut stores = Stores::new(dsn);
     let _lease = stores.claim_budget().map_err(|_| "Budget writer unavailable")?;
     stores.migrate().map_err(|_| "schema initialization failed")?;
@@ -61,7 +74,7 @@ fn run() -> Result<(), &'static str> {
     let notifications = app.clone();
     // A missed dispatch is repair work, not permission to issue another command.
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(2));
+        wait_for_poll(Duration::from_secs(2));
         if recovery.swap(0, Ordering::AcqRel) != 0 && stores.recover().is_err() {
             recovery.fetch_add(1, Ordering::Relaxed);
             eprintln!("projection recovery pending");

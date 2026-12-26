@@ -1,0 +1,13 @@
+use dtf_seedworks::Guid;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug)]
+pub struct Send {
+    pub product: String,
+    pub role: String,
+    pub to: String,
+    pub text: String,
+    pub attachments: Vec<Guid>,
+    pub reply_to: Option<Guid>,
+    pub extended_fields: BTreeMap<String, String>,
+}

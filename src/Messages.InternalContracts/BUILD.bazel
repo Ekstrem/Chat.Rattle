@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "messages_internal_contracts",
     root = "lib.rt",
-    srcs = ["lib.rt"],
+    srcs = glob(["**/*.rt"]),
     deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
     visibility = ["//src:__subpackages__"],
 )

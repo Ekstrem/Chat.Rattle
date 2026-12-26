@@ -1,0 +1,47 @@
+use super::Principal::Principal;
+use messages_jwt::Verifier;
+use messages_storage::access::Access;
+use std::env;
+use std::sync::Arc;
+
+pub enum Security {
+    Demo(String),
+    Required(Verifier, Arc<Access>),
+}
+
+impl Security {
+    pub fn load(mode: Option<&str>) -> Result<Self, &'static str> {
+        let configured = |key| env::var_os(key).is_some();
+        match mode {
+            Some("--local-budget") => {
+                if ["MESSAGES_JWT_KEY", "MESSAGES_ACCESS_TOKEN", "MESSAGES_ACCESS_PORT"].iter().any(|k| configured(*k)) {
+                    return Err("cannot mix demo and verified credentials");
+                }
+                let token = env::var("MESSAGES_LOCAL_TOKEN").map_err(|_| "missing local bearer")?;
+                if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                    return Err("invalid local bearer");
+                }
+                Ok(Self::Demo(token))
+            }
+            Some("--secure-budget") => {
+                if configured("MESSAGES_LOCAL_TOKEN") { return Err("demo token forbidden in secure mode"); }
+                let key = env::var("MESSAGES_JWT_KEY").map_err(|_| "missing JWT key")?;
+                let token = env::var("MESSAGES_ACCESS_TOKEN").map_err(|_| "missing AccessControl bearer")?;
+                if key == token { return Err("separate JWT and AccessControl credentials required"); }
+                let verifier = Verifier::new(key).ok_or("invalid JWT configuration")?;
+                let port = env::var("MESSAGES_ACCESS_PORT").ok().and_then(|v| v.parse::<u16>().ok())
+                    .filter(|p| *p >= 1024 && *p != 5432).ok_or("invalid AccessControl port")?;
+                let access = Access::loopback(port, token).ok_or("invalid AccessControl configuration")?;
+                Ok(Self::Required(verifier, Arc::new(access)))
+            }
+            _ => Err("expected --secure-budget or --local-budget (isolated loopback only)"),
+        }
+    }
+
+    pub fn identify(&self, token: &str) -> Option<Principal> {
+        match self {
+            Self::Demo(expected) => (token == expected).then_some(Principal::Demo),
+            Self::Required(verifier, access) => Some(Principal::Verified(verifier.identify(token)?, access.clone())),
+        }
+    }
+}

@@ -1,0 +1,5 @@
+pub struct Identity {
+    pub role: String,
+    pub product: String,
+    pub service: bool,
+}

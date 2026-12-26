@@ -1,0 +1,11 @@
+use crate::{Action, Reply};
+use dtf_seedworks::{CommandRequest, Guid, Request};
+
+pub struct Change {
+    pub token: Guid,
+    pub subject: String,
+    pub action: Action,
+}
+
+impl Request for Change { type Response = Reply; }
+impl CommandRequest for Change {}

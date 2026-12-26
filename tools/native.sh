@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Usage: bash tools/native.sh <pinned library checkout> <pinned upstream checkout> <bazelisk>
+# Usage: bash tools/native.sh <library checkout> <upstream checkout> <bazelisk> [output binary]
 set -euo pipefail
 ulimit -c 0
 root=$(cd "$(dirname "$0")/.." && pwd)
 lib=$(realpath "$1")
 compiler=$(realpath "$2")
 bazel=$(realpath "$3")
+if [[ $# == 4 ]]; then output=$(realpath -m "$4"); fi
 test "$(uname -s)" = Linux
 test "$(uname -m)" = x86_64
 grep -qw avx2 /proc/cpuinfo
@@ -21,9 +22,12 @@ ln -s "$compiler" "$work/rattle"
 git -C "$lib" -c core.autocrlf=false archive "$pin" | tar -xf - -C "$work/dtf"
 cp -R "$root/src" "$work/dtf/src"
 cd "$work/dtf"
-python3 -B -m analyzers.structure "$root"
+"$bazel" query --output=streamed_jsonproto '//src/...' > "$work/messages.jsonl"
+python3 -B -m analyzers.dependencies . "$work/messages.jsonl"
 "$bazel" build //src/Messages.Api:messages_api
-"$bazel" test --test_output=errors --nocache_test_results \
+"$bazel" test --test_output=all --nocache_test_results \
   //src/Messages.Domain.Tests:domain_test //src/Messages.IntegrationTests:integration_test //src/Messages.Api:http_test \
   //src/Messages.Api:jwt_test //src/Messages.Storage:access_test
-python3 -B -X utf8 "$root/tools/live.py" "$work/dtf/bazel-bin/src/Messages.Api/messages_api" --pg-bin "$(pg_config --bindir)"
+binary="$work/dtf/bazel-bin/src/Messages.Api/messages_api"
+python3 -B -X utf8 "$root/tools/live.py" "$binary" --pg-bin "$(pg_config --bindir)"
+if [[ $# == 4 ]]; then install -m 0555 "$binary" "$output"; fi

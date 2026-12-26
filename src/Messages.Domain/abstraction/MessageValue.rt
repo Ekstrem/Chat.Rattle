@@ -1,0 +1,21 @@
+use crate::{Chat, ReadReceipt};
+use dtf_seedworks::{BoundedContext, Context, ContextValue, Guid, ValueObject};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageValue {
+    Root { product: String, role: String, timestamp: i64 },
+    Text(String),
+    /// Ordered (product, role) pairs. `to` and ReadReceipt.addressee are legacy wire fields.
+    To { items: Vec<(String, String)>, to: Vec<String> },
+    Attachments(Vec<Guid>),
+    Reply(Option<Guid>),
+    ExtendedFields(BTreeMap<String, String>),
+    ReadReceipts(Vec<ReadReceipt>),
+}
+
+impl ValueObject for MessageValue {
+    fn context() -> Context { Chat::description() }
+}
+
+impl ContextValue<Chat> for MessageValue {}

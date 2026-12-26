@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "messages_application",
     root = "lib.rt",
-    srcs = ["lib.rt"],
+    srcs = glob(["**/*.rt"]),
     deps = [
         "@rattle//library/std", "//seedworks:dtf_seedworks", "//eventbus:dtf_eventbus",
         "//src/Messages.Domain:messages_domain", "//src/Messages.DomainServices:messages_domain_services",

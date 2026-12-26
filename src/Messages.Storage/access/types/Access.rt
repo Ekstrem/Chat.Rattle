@@ -1,0 +1,6 @@
+use std::net::SocketAddr;
+
+pub struct Access {
+    pub(in crate::access) address: SocketAddr,
+    pub(in crate::access) machine_token: String,
+}

@@ -1,0 +1,3 @@
+use dtf_seedworks::Guid;
+
+pub enum Reply { Accepted(Guid, Vec<String>), Rejected(Vec<String>), Missing(Guid) }

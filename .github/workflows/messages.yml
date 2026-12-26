@@ -1,16 +1,29 @@
-name: Messages Budget CQRS
+name: Build, test and publish Messages (Rattle)
 on:
   push:
+    branches: [main, 'dev*']
+    paths: ['src/**', 'tools/**', 'Dockerfile', '.github/workflows/messages.yml']
+  pull_request:
     branches: [main]
+    paths: ['src/**', 'tools/**', 'Dockerfile', '.github/workflows/messages.yml']
   workflow_dispatch:
+
+concurrency:
+  group: messages-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
+env:
+  IMAGE: ghcr.io/ekstrem/chat-rattle-messages
+  LIBRARIES: a38df5bef702524c490adac9f926b3b7c4fc22f1
+
 jobs:
-  native:
+  quality:
+    name: QG · structure, domain and all analyzer suites
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,7 +32,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: Ekstrem/DigiTFactory.Rattle.Libraries
-          ref: a38df5bef702524c490adac9f926b3b7c4fc22f1
+          ref: ${{ env.LIBRARIES }}
+          persist-credentials: false
+          path: libraries
+      - name: Require clean QG reports, including warnings and analysis gaps
+        run: |
+          /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
+          py="$RUNNER_TEMP/analysis/bin/python"
+          "$py" -m pip install --only-binary=:all: --require-hashes -r libraries/analyzers/requirements.txt
+          "$py" -B -X utf8 messages/tools/quality.py libraries
+
+  native:
+    name: Bazel dependency QG, build, tests and HTTP + PostgreSQL
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      executable: ${{ steps.binary.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: messages
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Ekstrem/DigiTFactory.Rattle.Libraries
+          ref: ${{ env.LIBRARIES }}
           persist-credentials: false
           path: libraries
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -41,5 +79,107 @@ jobs:
           curl --proto '=https' -fsSL --retry 3 https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64 -o bazel
           echo '37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1  bazel' | sha256sum -c -
           chmod +x bazel rattle/rattle/build/rattle
-      - name: Build .rt, run native tests and exercise the HTTP binary on an isolated database
-        run: bash messages/tools/native.sh libraries rattle ./bazel
+      - name: Enforce QG001/107/502, build .rt, run tests and exercise the binary on isolated databases
+        run: bash messages/tools/native.sh libraries rattle ./bazel "$RUNNER_TEMP/messages_api"
+      - id: binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: messages-api-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/messages_api
+          if-no-files-found: error
+          retention-days: 1
+
+  docker:
+    name: Docker · package and smoke-test the native binary
+    needs: [quality, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      archive: ${{ steps.image.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.native.outputs.executable }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/context
+      - name: Build linux/amd64 image from a binary-only context
+        run: |
+          grep -qw avx2 /proc/cpuinfo
+          docker build --platform linux/amd64 --file Dockerfile --tag "$IMAGE:$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" "$RUNNER_TEMP/context"
+      - name: Verify default secure profile, delivery and restart on a disposable cluster
+        run: /usr/bin/python3.12 -B -X utf8 tools/container.py "$IMAGE:$GITHUB_SHA" --pg-bin "$(pg_config --bindir)"
+      - name: Save the exact image that passed the smoke test
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          docker save "$IMAGE:$GITHUB_SHA" | gzip -n > messages.tar.gz
+          sha256sum messages.tar.gz > messages.tar.gz.sha256
+      - id: image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: messages-linux-amd64-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/messages.tar.gz
+            ${{ runner.temp }}/messages.tar.gz.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish tested image to GHCR
+    needs: [quality, native, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Ekstrem/Chat.Rattle'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # No source checkout, compiler or execution of the image in this job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.docker.outputs.archive }}
+          merge-multiple: true
+      - name: Verify archive and commit identity
+        run: |
+          sha256sum --check messages.tar.gz.sha256
+          docker load --input messages.tar.gz
+          revision=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE:$GITHUB_SHA")
+          test "$revision" = "$GITHUB_SHA"
+      - name: Push revision, then advance profile and latest only for the current main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKER_CONFIG: ${{ runner.temp }}/registry
+        run: |
+          mkdir -m 0700 "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA" | tee "$RUNNER_TEMP/push.log"
+          hash=$(awk '/digest: sha256:/ {print $3}' "$RUNNER_TEMP/push.log")
+          [[ "$hash" =~ ^sha256:[a-f0-9]{64}$ ]]
+          digest="$IMAGE@$hash"
+          docker pull "$digest"
+          test "$(docker image inspect -f '{{.Id}}' "$digest")" = "$(docker image inspect -f '{{.Id}}' "$IMAGE:$GITHUB_SHA")"
+          echo "\`docker pull $digest\`" >> "$GITHUB_STEP_SUMMARY"
+          tags=("budget-cqrs-${GITHUB_SHA:0:7}" "${GITHUB_SHA:0:7}")
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ "$head" == "$GITHUB_SHA" ]]; then
+            tags+=(budget-cqrs latest)
+          fi
+          for tag in "${tags[@]}"; do
+            docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+            echo "- \`$IMAGE:$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Report anonymous pull availability without changing package visibility
+        run: |
+          if docker --config "$(mktemp -d)" pull "$IMAGE:$GITHUB_SHA"; then
+            echo 'Anonymous pull verified.' | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Anonymous pull unavailable. Use GHCR read access or the Docker archive from this run.' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

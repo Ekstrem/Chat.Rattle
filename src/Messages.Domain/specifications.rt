@@ -1,3 +1,4 @@
+//! Pure specifications for message input and legacy addresses.
 use std::collections::{BTreeMap, BTreeSet};
 
 const CONTROL: &str = "text: управляющие символы запрещены (кроме \\n, \\r, \\t)";

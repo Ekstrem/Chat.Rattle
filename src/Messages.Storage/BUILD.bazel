@@ -1,12 +1,23 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
-    name = "messages_storage",
-    root = "lib.rt",
-    srcs = glob(["*.rt"]),
+    name = "messages_codec",
+    root = "codec.rt",
+    srcs = ["codec.rt"] + glob(["wire/*.rt"]),
     deps = [
         "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
-        "//postgres:dtf_postgres", "//src/Messages.Domain:messages_domain",
+        "//src/Messages.Domain:messages_domain",
+    ],
+    visibility = ["//src:__subpackages__"],
+)
+
+rattle_library(
+    name = "messages_storage",
+    root = "lib.rt",
+    srcs = glob(["*.rt", "access/types/*.rt", "database/*.rt"], exclude = ["codec.rt"]),
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
+        "//postgres:dtf_postgres", "//src/Messages.Domain:messages_domain", ":messages_codec",
     ],
     visibility = ["//src:__subpackages__"],
 )

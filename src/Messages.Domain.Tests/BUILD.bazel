@@ -6,7 +6,7 @@ rattle_library(
     srcs = glob(["*.rt"]),
     deps = [
         "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
-        "//src/Messages.Domain:messages_domain",
+        "//src/Messages.Storage:messages_codec", "//src/Messages.Domain:messages_domain",
     ],
     testonly = True,
 )

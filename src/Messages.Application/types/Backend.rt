@@ -1,0 +1,9 @@
+use dtf_seedworks::{Guid, ModelRepository};
+use messages_domain::MessageValue;
+
+pub trait Backend: Clone + Send + Sync + 'static {
+    type Error: Send + 'static;
+    type Events: ModelRepository<MessageValue, Self::Error>;
+    fn open(&self) -> Result<Self::Events, Self::Error>;
+    fn next_id(&self) -> Result<Guid, Self::Error>;
+}

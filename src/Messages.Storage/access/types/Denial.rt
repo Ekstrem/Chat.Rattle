@@ -1,0 +1,4 @@
+pub struct Denial {
+    pub reason: String,
+    pub escalation_role: Option<String>,
+}

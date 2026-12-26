@@ -1,0 +1,11 @@
+use crate::IMessages;
+use dtf_seedworks::{BoundedContext, Context};
+
+pub enum Chat {}
+impl IMessages for Chat {}
+
+impl BoundedContext for Chat {
+    fn description() -> Context {
+        Context { name: "Chat", microservice_version: 1 }
+    }
+}

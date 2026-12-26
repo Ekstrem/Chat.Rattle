@@ -1,0 +1,49 @@
+use crate::{base64url, identity, messages_hs256, object, Identity, OPENSSL_cleanse};
+use dtf_serialization::json::Json;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
+
+pub struct Verifier {
+    key: Vec<u8>,
+}
+
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        if !self.key.is_empty() {
+            // The owned buffer is exclusively borrowed until cleansing completes.
+            unsafe { OPENSSL_cleanse(self.key.as_mut_ptr(), self.key.len()); }
+        }
+    }
+}
+
+impl Verifier {
+    pub fn new(signing_key: String) -> Option<Self> {
+        let valid = signing_key.len() >= 32 && signing_key.len() <= i32::MAX as usize
+            && !signing_key.trim().is_empty();
+        // Literal UTF-8 bytes, including surrounding whitespace. Clean up rejected keys too.
+        valid.then_some(Self { key: signing_key.into_bytes() })
+    }
+
+    pub fn identify(&self, token: &str) -> Option<Identity> {
+        if token.len() > MAX_TOKEN_BYTES { return None; }
+        let (signed, signature) = token.rsplit_once('.')?;
+        let (header, payload) = signed.split_once('.')?;
+        if header.is_empty() || payload.is_empty() || payload.contains('.') || signature.len() != 43 {
+            return None;
+        }
+        let signature = base64url(signature)?;
+        // Authenticate the original bytes with a fixed algorithm before parsing either object.
+        // The C shim borrows all three slices for this call only and returns 1 on success.
+        if unsafe { messages_hs256(&self.key, signed.as_bytes(), &signature) } != 1 { return None; }
+        let header = object(header)?;
+        if !matches!(header.get("alg"), Some(Json::String(alg)) if alg == "HS256")
+            || header.contains_key("crit") || header.contains_key("b64")
+        {
+            return None;
+        }
+        let claims = object(payload)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        identity(&claims, now)
+    }
+}
