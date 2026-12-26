@@ -107,12 +107,12 @@ impl<B: Backend> Commands<B> {
             Err(DeliveryError::Busy | DeliveryError::Closed) => return Err(Failure::Busy),
             Err(DeliveryError::Load(StoreError::Conflict)) => return Err(Failure::Conflict),
             Err(DeliveryError::Durable(_) | DeliveryError::Unknown) => {
-                // Never re-send a command after an uncertain commit. Read the
-                // primary with a fresh session, even on a unique-token race.
-                let mut check = self.backend.open().map_err(|_| Failure::Storage)?;
-                let confirmed = replay(&mut check)?.ok_or(Failure::Storage)?;
+                // The event may be committed without a dispatch. Schedule repair
+                // before either opening the confirmation session or reading the
+                // token can fail. Recovery only replays committed events.
                 self.recovery_required.fetch_add(1, Ordering::Relaxed);
-                return Ok(confirmed);
+                let mut check = self.backend.open().map_err(|_| Failure::Storage)?;
+                return replay(&mut check)?.ok_or(Failure::Storage);
             }
             Err(_) => return Err(Failure::Storage),
         };

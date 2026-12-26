@@ -165,9 +165,48 @@ def tied_history(s):
     print('PASS equal historical timestamps, clock rollback, 8 concurrent sends and monotone restart', flush=True)
 
 
+def uncertain_commit(s):
+    # Distinguish an unavailable confirmation from a failed event INSERT.
+    # No later writer or startup replay may mask a lost repair signal.
+    token = guid()
+    msg = dict(correlationToken=token, product='Alpha', role='@BE', to='@Solo@Beta', text='uncertain commit')
+    ids = f'''SELECT "Id" FROM {EVENTS} WHERE "CorrelationToken"='{token}' '''
+    pointers = f'''SELECT count(*) FROM {JOURNAL} WHERE "Payload"->>'correlationId'='{token}' '''
+    inbox = '/messages/inbox?product=Beta&role=%40Solo'
+    with s.api(), ThreadPoolExecutor(1) as pool:
+        s.sql(f'''CREATE FUNCTION fail_append() RETURNS trigger LANGUAGE plpgsql AS $$
+                  BEGIN RAISE EXCEPTION 'fixture journal unavailable'; END; $$;
+                  CREATE TRIGGER offline BEFORE INSERT ON {JOURNAL}
+                  FOR EACH ROW EXECUTE FUNCTION fail_append()''')
+        try:
+            with s.lock(JOURNAL):
+                result = pool.submit(s.call, SEND, msg, status=500, raw=True)
+                mid = wait_for(lambda: s.sql(ids), 'durable send before journal')
+                wait_for(lambda: s.sql("SELECT count(*) FROM pg_stat_activity WHERE usename='messages_app' "
+                                       "AND datname=current_database() AND wait_event_type='Lock' "
+                                       "AND query LIKE '%integration_events%'") == '1', 'journal barrier')
+                # The primary commit is visible, but the application will be
+                # unable to confirm its outcome when the journal fails.
+                s.sql(f'REVOKE SELECT ON {EVENTS} FROM messages_app')
+                assert not result.done()
+            headers, _ = result.result(timeout=8)
+            assert headers['X-Correlation-Id'] == token and s.sql(pointers) == '0'
+            assert not s.call(inbox)['messages']
+        finally:
+            s.sql(f'''DROP TRIGGER offline ON {JOURNAL}; DROP FUNCTION fail_append();
+                      GRANT SELECT ON {EVENTS} TO messages_app''')
+        wait_for(lambda: s.sql(pointers) == '1', 'unconfirmed commit must schedule its own repair', timeout=18)
+        page = wait_for(lambda: s.call(inbox)['messages'], 'unconfirmed delivery')
+        assert [row['messageId'] for row in page] == [mid]
+        assert s.call(SEND, msg)['messageId'] == mid and s.sql(ids) == mid and s.sql(pointers) == '1'
+        assert not s.call(inbox)['messages']
+        print('PASS journal and confirmation unavailable after COMMIT: 500, autonomous repair, one delivery and safe retry', flush=True)
+
+
 def exercise_inbox(s):
     mid = concurrent_reads(s)
     partial_recovery(s, mid)
     projection_gap(s)
     broadcast(s)
     tied_history(s)
+    uncertain_commit(s)
