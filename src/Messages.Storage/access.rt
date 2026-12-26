@@ -1,0 +1,311 @@
+//! One verdict per loopback connection. No proxy, redirects, retries or caller headers.
+use dtf_serialization::json::{self, Json};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_BODY: usize = 16 * 1024;
+
+pub struct Access {
+    address: SocketAddr,
+    machine_token: String,
+}
+
+pub struct Denial {
+    pub reason: String,
+    pub escalation_role: Option<String>,
+}
+
+fn invalid() -> Denial {
+    Denial { reason: "access-control: некорректный вердикт".into(), escalation_role: None }
+}
+
+fn io_error(error: io::Error) -> Denial {
+    if error.kind() == io::ErrorKind::InvalidData { return invalid(); }
+    Denial { reason: "access-control: сервис недоступен".into(), escalation_role: None }
+}
+
+impl Access {
+    pub fn loopback(port: u16, machine_token: String) -> Option<Self> {
+        // RFC 6750 b64token, supplied raw by the composition root only.
+        let token = machine_token.trim_end_matches('=');
+        if port == 0 || token.is_empty() || !token.bytes().all(|b|
+            b.is_ascii_alphanumeric() || b"-._~+/".contains(&b)) { return None; }
+        Some(Self { address: SocketAddr::from(([127, 0, 0, 1], port)), machine_token })
+    }
+
+    pub fn can_write(&self, product: &str, role: &str, target: &str) -> Result<(), Denial> {
+        self.ask("can-write", product, role, target)
+    }
+
+    pub fn can_read(&self, product: &str, role: &str, target: &str) -> Result<(), Denial> {
+        self.ask("can-read", product, role, target)
+    }
+
+    fn ask(&self, operation: &str, product: &str, role: &str, target: &str) -> Result<(), Denial> {
+        let deadline = Instant::now() + TIMEOUT;
+        let request = format!("GET /access/{}?product={}&role={}&target={} HTTP/1.1\r\n\
+            Host: {}\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            operation, encode(product), encode(role), encode(target), self.address, self.machine_token);
+        let input = send(&self.address, request.as_bytes(), deadline).map_err(io_error)?;
+        let result = response(input, &self.machine_token);
+        remaining(deadline).map_err(io_error)?;
+        result
+    }
+}
+
+fn encode(value: &str) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+// Recompute the same absolute budget for every system call, including partial I/O.
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+    Ok(left)
+}
+
+struct TimedRead { socket: TcpStream, deadline: Instant }
+
+fn send(address: &SocketAddr, mut request: &[u8], deadline: Instant) -> io::Result<TimedRead> {
+    let mut socket = TcpStream::connect_timeout(address, remaining(deadline)?)?;
+    while !request.is_empty() {
+        socket.set_write_timeout(Some(remaining(deadline)?))?;
+        let n = socket.write(request)?;
+        if n == 0 { return Err(io::ErrorKind::WriteZero.into()); }
+        request = &request[n..];
+    }
+    Ok(TimedRead { socket, deadline })
+}
+
+impl Read for TimedRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.socket.read(buf)
+    }
+}
+
+fn line(input: &mut impl BufRead, budget: &mut usize) -> Result<String, Denial> {
+    if *budget < 2 { return Err(invalid()); }
+    let mut text = String::new();
+    let size = input.take((*budget).min(MAX_HEAD) as u64).read_line(&mut text).map_err(io_error)?;
+    if size == 0 { return Err(io_error(io::ErrorKind::UnexpectedEof.into())); }
+    if !text.ends_with("\r\n") { return Err(invalid()); }
+    *budget -= size;
+    text.truncate(size - 2);
+    if !text.bytes().all(|b| b == b'\t' || (b' '..=b'~').contains(&b)) { return Err(invalid()); }
+    Ok(text)
+}
+
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn fields(input: &mut impl BufRead, budget: &mut usize) -> Result<BTreeMap<String, String>, Denial> {
+    let mut headers = BTreeMap::new();
+    loop {
+        let text = line(input, budget)?;
+        if text.is_empty() { return Ok(headers); }
+        let (name, value) = text.split_once(':').ok_or_else(invalid)?;
+        if name.is_empty() || !name.bytes().all(token_byte)
+            || headers.insert(name.to_ascii_lowercase(), value.trim().to_string()).is_some() {
+            return Err(invalid());
+        }
+    }
+}
+
+fn response(source: impl Read, token: &str) -> Result<(), Denial> {
+    let mut input = BufReader::new(source);
+    let mut budget = MAX_HEAD;
+    let status = line(&mut input, &mut budget)?;
+    let (code, _) = status.strip_prefix("HTTP/1.1 ").and_then(|s| s.split_once(' ')).ok_or_else(invalid)?;
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
+    match code.parse::<u16>() {
+        Ok(204 | 205) => return Err(invalid()),
+        Ok(200..=299) => (),
+        Ok(400..=599) => return Err(Denial {
+            reason: format!("access-control: HTTP {}", code), escalation_role: None,
+        }),
+        _ => return Err(invalid()),
+    }
+    let headers = fields(&mut input, &mut budget)?;
+    if headers.contains_key("content-encoding") { return Err(invalid()); }
+    let body = match (headers.get("content-length"), headers.get("transfer-encoding")) {
+        (Some(len), None) if len.bytes().all(|b| b.is_ascii_digit()) && !headers.contains_key("trailer") => {
+            let size = len.parse::<usize>().map_err(|_| invalid())?;
+            if size > MAX_BODY { return Err(invalid()); }
+            let mut bytes = vec![0; size];
+            input.read_exact(&mut bytes).map_err(io_error)?;
+            bytes
+        }
+        (None, Some(te)) if te.eq_ignore_ascii_case("chunked") => {
+            let bytes = chunks(&mut input)?;
+            let trailers = fields(&mut input, &mut budget)?;
+            if trailers.keys().any(|name| headers.contains_key(name) || matches!(name.as_str(),
+                "content-length" | "transfer-encoding" | "content-encoding" | "trailer" | "connection" | "host")) {
+                return Err(invalid());
+            }
+            bytes
+        }
+        _ => return Err(invalid()),
+    };
+    // Never wait for EOF on a complete frame or reuse the connection.
+    if !input.buffer().is_empty() { return Err(invalid()); }
+    verdict(&body, token)
+}
+
+fn chunks(input: &mut impl BufRead) -> Result<Vec<u8>, Denial> {
+    let mut body = Vec::new();
+    // Allow a size line per single-byte chunk, but bound aggregate extension overhead.
+    let mut budget = 3 * MAX_BODY + MAX_HEAD;
+    loop {
+        let text = line(input, &mut budget)?;
+        let n = text.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+        let size = usize::from_str_radix(&text[..n], 16).map_err(|_| invalid())?;
+        if size > MAX_BODY - body.len() { return Err(invalid()); }
+        extensions(&text[n..])?;
+        if size == 0 { return Ok(body); }
+        let start = body.len();
+        body.resize(start + size, 0);
+        input.read_exact(&mut body[start..]).map_err(io_error)?;
+        let mut end = [0; 2];
+        input.read_exact(&mut end).map_err(io_error)?;
+        if &end != b"\r\n" { return Err(invalid()); }
+    }
+}
+
+// Ignore chunk extensions only after validating their token / quoted-string syntax.
+fn extensions(mut rest: &str) -> Result<(), Denial> {
+    while !rest.is_empty() {
+        rest = rest.trim_start().strip_prefix(';').ok_or_else(invalid)?.trim_start();
+        let name = rest.bytes().take_while(|b| token_byte(*b)).count();
+        if name == 0 { return Err(invalid()); }
+        rest = &rest[name..];
+        if let Some(value) = rest.trim_start().strip_prefix('=') {
+            let value = value.trim_start();
+            if let Some(quoted) = value.strip_prefix('"') {
+                let mut bytes = quoted.bytes();
+                loop {
+                    match bytes.next().ok_or_else(invalid)? {
+                        b'"' => break,
+                        b'\\' => { bytes.next().ok_or_else(invalid)?; }
+                        _ => (),
+                    }
+                }
+                rest = &quoted[quoted.len() - bytes.len()..];
+            } else {
+                let n = value.bytes().take_while(|b| token_byte(*b)).count();
+                if n == 0 { return Err(invalid()); }
+                rest = &value[n..];
+            }
+        }
+    }
+    Ok(())
+}
+
+fn optional(value: Option<Json>) -> Result<Option<String>, Denial> {
+    match value {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(text)) => Ok(Some(text)),
+        _ => Err(invalid()),
+    }
+}
+
+fn verdict(body: &[u8], token: &str) -> Result<(), Denial> {
+    let text = std::str::from_utf8(body).map_err(|_| invalid())?;
+    // dtf_serialization rejects duplicate decoded keys, including escaped aliases.
+    let mut fields = match json::parse(text) {
+        Ok(Json::Object(fields)) => fields,
+        _ => return Err(invalid()),
+    };
+    let reason = optional(fields.remove("reason"))?;
+    let escalation_role = optional(fields.remove("escalationRole"))?;
+    match fields.remove("allowed") {
+        Some(Json::Bool(true)) => Ok(()),
+        Some(Json::Bool(false)) => {
+            let mut reason = reason.unwrap_or_default().replace(token, "[redacted]");
+            if reason.contains(token) { reason.clear(); }
+            Err(Denial { reason, escalation_role: escalation_role.filter(|role| !role.contains(token)) })
+        }
+        _ => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALLOW: &str = r#"{"allowed":true}"#;
+
+    fn frame(headers: &str, body: &str) -> Result<(), Denial> {
+        let wire = format!("HTTP/1.1 200 OK\r\n{}\r\n\r\n{}", headers, body);
+        response(wire.as_bytes(), "fixture")
+    }
+
+    #[test]
+    fn shared_client_requires_raw_bearer_and_encodes_utf8() {
+        fn shared<T: Send + Sync>() {}
+        shared::<Access>();
+        assert!(Access::loopback(0, "fixture".into()).is_none());
+        for token in ["", "=", "a=b", "Bearer a", "a\r\nX: b", "я"] {
+            assert!(Access::loopback(1, token.into()).is_none());
+        }
+        assert!(Access::loopback(1, "a-._~+/==".into()).is_some());
+        assert_eq!(encode("@я+ &/#?%\r\n"), "%40%D1%8F%2B%20%26%2F%23%3F%25%0D%0A");
+        assert!(remaining(Instant::now()).is_err());
+    }
+
+    #[test]
+    fn checks_entire_json_before_allow_and_redacts_echo() {
+        for body in ["{}", r#"{"allowed":"true"}"#, r#"{"allowed":true,"\u0061llowed":true}"#,
+            r#"{"allowed":true,"reason":0}"#, r#"{"allowed":true,"escalationRole":[]}"#, "{\"allowed\":true}x"] {
+            assert!(verdict(body.as_bytes(), "fixture").is_err());
+        }
+        let deny = br#"{"allowed":false,"reason":"echo fixture","escalationRole":"@fixture"}"#;
+        let error = verdict(deny, "fixture").unwrap_err();
+        assert_eq!(error.reason, "echo [redacted]");
+        assert!(error.escalation_role.is_none());
+        let deny = br#"{"allowed":false,"reason":null,"escalationRole":"@LM"}"#;
+        assert_eq!(verdict(deny, "fixture").unwrap_err().escalation_role.as_deref(), Some("@LM"));
+    }
+
+    #[test]
+    fn accepts_only_bounded_unambiguous_success() {
+        assert!(frame("Content-Length: 16", ALLOW).is_ok());
+        let padded = format!("{}{}", ALLOW, " ".repeat(MAX_BODY - ALLOW.len()));
+        assert!(frame("Content-Length: 16384", &padded).is_ok());
+        assert!(frame("Content-Length: 16385", &(padded + " ")).is_err());
+        assert!(frame(&format!("Content-Length: 16\r\nX: {}", "x".repeat(MAX_HEAD)), ALLOW).is_err());
+        for bad in ["Content-Length: 16\r\ncontent-length: 16", "Content-Length: +16",
+            "Content-Length: 16\r\nTransfer-Encoding: chunked", "Content-Length: 17", "X: missing"] {
+            assert!(frame(bad, ALLOW).is_err());
+        }
+        for code in ["204", "302", "503", "+200"] {
+            let wire = format!("HTTP/1.1 {} No\r\nContent-Length: 16\r\n\r\n{}", code, ALLOW);
+            assert!(response(wire.as_bytes(), "fixture").is_err());
+        }
+    }
+
+    #[test]
+    fn requires_complete_chunk_framing_and_bounded_trailers() {
+        let chunked = |body: &str| frame("Transfer-Encoding: Chunked", body);
+        assert!(chunked("A;foo=\"a;b\"\r\n{\"allowed\"\r\n6\r\n:true}\r\n0\r\nX-End: yes\r\n\r\n").is_ok());
+        for suffix in ["", "0\r\n", "0\r\nContent-Length: 16\r\n\r\n", "0;\r\n\r\n", "4000\r\n"] {
+            assert!(chunked(&format!("10\r\n{}\r\n{}", ALLOW, suffix)).is_err());
+        }
+    }
+}

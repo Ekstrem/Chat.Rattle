@@ -1,4 +1,4 @@
-use super::{App, http::Request};
+use super::{App, Request};
 use messages_storage::notifications;
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -16,6 +16,10 @@ pub fn serve(app: &App, req: Request, socket: &mut TcpStream) -> io::Result<()> 
     let Some(product) = req.query.get("product").filter(|p| !p.trim().is_empty()) else {
         return fail(socket, "400 Bad Request", "product: обязателен");
     };
+    // A cross-product read verdict is not a subscription grant.
+    if !req.principal.as_ref().is_some_and(|p| p.may_subscribe(product)) {
+        return fail(socket, "403 Forbidden", "");
+    }
     let active = app.streams.fetch_add(1, Ordering::Relaxed);
     let _slot = Slot(&app.streams);
     if active >= 16 { return fail(socket, "503 Service Unavailable", "busy"); }

@@ -3,8 +3,11 @@
 //! Local Budget CQRS process. Never default to PG environment settings, a
 //! production database, an unauthenticated listener, or a public interface.
 use messages_http as http;
+mod auth;
 mod routes;
 mod stream;
+
+type Request = http::Request<auth::Principal>;
 
 use dtf_eventbus::CommandQueue;
 use dtf_postgres::Error;
@@ -36,13 +39,8 @@ struct App {
 
 fn run() -> Result<(), &'static str> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("--local-budget") || args.next().is_some() {
-        return Err("expected --local-budget (isolated loopback only)");
-    }
-    let token = std::env::var("MESSAGES_LOCAL_TOKEN").map_err(|_| "missing local bearer")?;
-    if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        return Err("invalid local bearer");
-    }
+    let security = auth::Security::load(args.next().as_deref())?;
+    if args.next().is_some() { return Err("expected exactly one Budget profile"); }
     let pg = std::env::var("MESSAGES_PG_PORT").ok().and_then(|v| v.parse::<u16>().ok()).filter(|p| *p >= 1024 && *p != 5432)
         .ok_or("set a dedicated test cluster port")?;
     let port = std::env::var("MESSAGES_HTTP_PORT").unwrap_or_else(|_| "0".into()).parse::<u16>().map_err(|_| "HTTP port")?;
@@ -70,7 +68,7 @@ fn run() -> Result<(), &'static str> {
     });
     println!("Messages Budget http://{} replayed={}", listener.local_addr().map_err(|_| "address")?, replayed);
     io::stdout().flush().map_err(|_| "stdout")?;
-    http::serve(listener, token, move |req| routes::handle(&app, req),
+    http::serve(listener, move |token| security.identify(token), move |req| routes::handle(&app, req),
         move |req, socket| stream::serve(&notifications, req, socket)).map_err(|_| "HTTP listener failed")
 }
 

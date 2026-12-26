@@ -4,6 +4,7 @@
 //! notification log and projections. A libpq client never crosses a thread.
 pub mod views;
 pub mod notifications;
+pub mod access;
 
 use dtf_postgres::{Client, Error};
 use dtf_postgres::event::{Entry, EventLog, FullEventStore};

@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+
+//! Messages accepts compact HS256 JWTs only. The HTTP adapter owns Bearer parsing.
+use dtf_serialization::json::{self, Json};
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const NAME_IDENTIFIER: &str = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier";
+const SKEW_SECONDS: u64 = 30;
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
+
+unsafe extern "C" {
+    fn messages_hs256(key: &[u8], signed: &[u8], signature: &[u8]) -> i32;
+    fn OPENSSL_cleanse(ptr: *mut u8, len: usize);
+}
+
+pub struct Identity {
+    pub role: String,
+    pub product: String,
+    pub service: bool,
+}
+
+pub struct Verifier {
+    key: Vec<u8>,
+}
+
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        if !self.key.is_empty() {
+            // The owned buffer is exclusively borrowed until cleansing completes.
+            unsafe { OPENSSL_cleanse(self.key.as_mut_ptr(), self.key.len()); }
+        }
+    }
+}
+
+impl Verifier {
+    pub fn new(signing_key: String) -> Option<Self> {
+        let valid = signing_key.len() >= 32 && signing_key.len() <= i32::MAX as usize
+            && !signing_key.trim().is_empty();
+        // Literal UTF-8 bytes, including surrounding whitespace. Clean up rejected keys too.
+        valid.then_some(Self { key: signing_key.into_bytes() })
+    }
+
+    pub fn identify(&self, token: &str) -> Option<Identity> {
+        if token.len() > MAX_TOKEN_BYTES { return None; }
+        let (signed, signature) = token.rsplit_once('.')?;
+        let (header, payload) = signed.split_once('.')?;
+        if header.is_empty() || payload.is_empty() || payload.contains('.') || signature.len() != 43 {
+            return None;
+        }
+        let signature = base64url(signature)?;
+        // Authenticate the original bytes with a fixed algorithm before parsing either object.
+        // The C shim borrows all three slices for this call only and returns 1 on success.
+        if unsafe { messages_hs256(&self.key, signed.as_bytes(), &signature) } != 1 { return None; }
+        let header = object(header)?;
+        if !matches!(header.get("alg"), Some(Json::String(alg)) if alg == "HS256")
+            || header.contains_key("crit") || header.contains_key("b64")
+        {
+            return None;
+        }
+        let claims = object(payload)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        identity(&claims, now)
+    }
+}
+
+// JOSE uses the URL alphabet, no padding, and zero unused bits in the last sextet.
+fn base64url(segment: &str) -> Option<Vec<u8>> {
+    if segment.is_empty() || segment.len() % 4 == 1 { return None; }
+    let mut bytes = Vec::with_capacity(segment.len() * 3 / 4);
+    let mut bits = 0u16;
+    let mut count = 0;
+    for byte in segment.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | digit as u16;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    (bits == 0).then_some(bytes)
+}
+
+fn object(segment: &str) -> Option<BTreeMap<String, Json>> {
+    let data = base64url(segment)?;
+    match json::parse(std::str::from_utf8(&data).ok()?).ok()? {
+        Json::Object(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+// Match FindFirst without treating a malformed claim as a missing one.
+fn first(value: Option<&Json>) -> Option<Option<&str>> {
+    match value {
+        None | Some(Json::Null) => Some(None),
+        Some(Json::String(s)) => Some(Some(s)),
+        Some(Json::Array(items)) if items.iter().all(|v| matches!(v, Json::String(_))) => {
+            match items.first() {
+                Some(Json::String(s)) => Some(Some(s)),
+                _ => Some(None),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn audience(value: &Json) -> bool {
+    match value {
+        Json::String(s) => s == "chat",
+        Json::Array(items) => items.iter().all(|v| matches!(v, Json::String(_)))
+            && items.iter().any(|v| matches!(v, Json::String(s) if s == "chat")),
+        _ => false,
+    }
+}
+
+fn date(value: &Json) -> Option<u64> {
+    match value {
+        Json::Number(n) => n.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn address_part(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|c| {
+        c == '@' || c == '+' || c.is_whitespace() || c.is_control()
+    })
+}
+
+fn identity(claims: &BTreeMap<String, Json>, now: u64) -> Option<Identity> {
+    if !matches!(claims.get("iss"), Some(Json::String(s)) if s == "chat")
+        || !audience(claims.get("aud")?)
+    {
+        return None;
+    }
+    // Chat.Rust validates exp and optional nbf in whole seconds; iat is informational.
+    let exp = date(claims.get("exp")?)?;
+    if exp < now.saturating_sub(SKEW_SECONDS) { return None; }
+    match claims.get("nbf") {
+        None | Some(Json::Null) => (),
+        Some(value) => {
+            let nbf = date(value)?;
+            if nbf > exp || nbf > now.saturating_add(SKEW_SECONDS) { return None; }
+        }
+    }
+
+    let product = first(claims.get("product"))??;
+    let role = first(claims.get("role"))?.or(first(claims.get(NAME_IDENTIFIER))?)?;
+    // A verified reader is exactly one @role@product, never a list or broadcast.
+    if !address_part(role.strip_prefix('@')?) || !address_part(product)
+        || role.chars().count() > 64 || product.chars().count() > 64
+    {
+        return None;
+    }
+    let service = first(claims.get("kind"))?.is_some_and(|s| s.eq_ignore_ascii_case("service"));
+    Some(Identity { role: role.to_owned(), product: product.to_owned(), service })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims() -> BTreeMap<String, Json> {
+        let mut fields = BTreeMap::new();
+        for (name, value) in [("iss", "chat"), ("aud", "chat"), ("role", "@BE"), ("product", "Chat")] {
+            fields.insert(name.to_owned(), Json::String(value.to_owned()));
+        }
+        fields.insert("exp".into(), Json::Number("2000".into()));
+        fields
+    }
+
+    #[test]
+    fn verifier_is_shareable_and_requires_nonblank_utf8_bytes() {
+        fn shareable<T: Send + Sync>() {}
+        shareable::<Verifier>();
+        assert!(Verifier::new("x".repeat(31)).is_none());
+        assert!(Verifier::new(" \t".repeat(16)).is_none());
+        assert!(Verifier::new("é".repeat(16)).is_some());
+    }
+
+    #[test]
+    fn only_canonical_unpadded_base64url() {
+        assert_eq!(base64url("_w"), Some(vec![255]));
+        assert_eq!(base64url("-_8"), Some(vec![251, 255]));
+        assert_eq!(base64url("AAAA"), Some(vec![0, 0, 0]));
+        for segment in ["", "A", "_x", "-_9", "+/8", "_w==", "A A", "A.A"] {
+            assert!(base64url(segment).is_none());
+        }
+    }
+
+    #[test]
+    fn skew_is_inclusive_and_never_extends_an_inverted_interval() {
+        let mut fields = claims();
+        assert!(identity(&fields, 2030).is_some());
+        assert!(identity(&fields, 2031).is_none());
+        fields.insert("nbf".into(), Json::Number("2000".into()));
+        assert!(identity(&fields, 1970).is_some());
+        assert!(identity(&fields, 1969).is_none());
+        fields.insert("nbf".into(), Json::Number("2001".into()));
+        assert!(identity(&fields, 2000).is_none());
+        for text in ["2000.0", "2e3", "-1", "18446744073709551616"] {
+            assert!(date(&Json::Number(text.into())).is_none());
+        }
+    }
+
+    #[test]
+    fn first_string_or_literal_name_identifier_but_not_sub() {
+        let mut fields = claims();
+        fields.remove("role");
+        fields.insert("sub".into(), Json::String("@BE".into()));
+        assert!(identity(&fields, 2000).is_none());
+        fields.insert(NAME_IDENTIFIER.into(), Json::String("@service".into()));
+        fields.insert("kind".into(), Json::String("sErViCe".into()));
+        let id = identity(&fields, 2000).unwrap();
+        assert!(id.service && id.role == "@service");
+        fields.insert("role".into(), Json::Array(vec![Json::String("@BE".into()), Json::String("@TE".into())]));
+        assert!(identity(&fields, 2000).unwrap().role == "@BE");
+        fields.insert("role".into(), Json::Array(vec![Json::String("@BE".into()), Json::Null]));
+        assert!(identity(&fields, 2000).is_none());
+    }
+
+    #[test]
+    fn identity_must_fit_one_address() {
+        for (name, invalid) in [("role", "@"), ("role", "ALL"), ("role", "@BE+@TE"), ("role", "@BE@Chat"),
+                                ("product", "X+Y"), ("product", "X@Y"), ("product", "X Y"), ("product", "X\0Y")] {
+            let mut fields = claims();
+            fields.insert(name.into(), Json::String(invalid.into()));
+            assert!(identity(&fields, 2000).is_none());
+        }
+        let mut fields = claims();
+        fields.insert("product".into(), Json::String("Я".repeat(64)));
+        assert!(identity(&fields, 2000).is_some());
+        fields.insert("product".into(), Json::String("Я".repeat(65)));
+        assert!(identity(&fields, 2000).is_none());
+    }
+}

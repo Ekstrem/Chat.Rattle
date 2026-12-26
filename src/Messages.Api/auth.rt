@@ -1,0 +1,131 @@
+//! Authenticate once at the HTTP boundary. Resolve each access verdict afresh,
+//! including for retries: a correlation token is not an authorization grant.
+use super::{http::Response, routes::{error, response}};
+use dtf_serialization::json::Json;
+use messages_domain::recipients;
+use messages_jwt::{Identity, Verifier};
+use messages_storage::access::{Access, Denial};
+use std::collections::BTreeMap;
+use std::env;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub enum Security {
+    Demo(String),
+    Required(Verifier, Arc<Access>),
+}
+
+pub enum Principal {
+    Demo,
+    Verified(Identity, Arc<Access>),
+}
+
+impl Security {
+    pub fn load(mode: Option<&str>) -> Result<Self, &'static str> {
+        let configured = |key| env::var_os(key).is_some();
+        match mode {
+            Some("--local-budget") => {
+                if ["MESSAGES_JWT_KEY", "MESSAGES_ACCESS_TOKEN", "MESSAGES_ACCESS_PORT"].iter().any(|k| configured(*k)) {
+                    return Err("cannot mix demo and verified credentials");
+                }
+                let token = env::var("MESSAGES_LOCAL_TOKEN").map_err(|_| "missing local bearer")?;
+                if !(32..=128).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                    return Err("invalid local bearer");
+                }
+                Ok(Self::Demo(token))
+            }
+            Some("--secure-budget") => {
+                if configured("MESSAGES_LOCAL_TOKEN") { return Err("demo token forbidden in secure mode"); }
+                let key = env::var("MESSAGES_JWT_KEY").map_err(|_| "missing JWT key")?;
+                let token = env::var("MESSAGES_ACCESS_TOKEN").map_err(|_| "missing AccessControl bearer")?;
+                if key == token { return Err("separate JWT and AccessControl credentials required"); }
+                let verifier = Verifier::new(key).ok_or("invalid JWT configuration")?;
+                let port = env::var("MESSAGES_ACCESS_PORT").ok().and_then(|v| v.parse::<u16>().ok())
+                    .filter(|p| *p >= 1024 && *p != 5432).ok_or("invalid AccessControl port")?;
+                let access = Access::loopback(port, token).ok_or("invalid AccessControl configuration")?;
+                Ok(Self::Required(verifier, Arc::new(access)))
+            }
+            _ => Err("expected --secure-budget or --local-budget (isolated loopback only)"),
+        }
+    }
+
+    pub fn identify(&self, token: &str) -> Option<Principal> {
+        match self {
+            Self::Demo(expected) => (token == expected).then_some(Principal::Demo),
+            Self::Required(verifier, access) => Some(Principal::Verified(verifier.identify(token)?, access.clone())),
+        }
+    }
+}
+
+fn write_denied(denial: Denial) -> Response {
+    response(403, Json::Object(BTreeMap::from([
+        ("reasons".into(), Json::Array(vec![Json::String(denial.reason)])),
+        ("escalationRole".into(), denial.escalation_role.map(Json::String).unwrap_or(Json::Null)),
+    ])))
+}
+
+impl Principal {
+    // Product names are case-sensitive. Never persist role spelling from the
+    // request in verified mode, even when it matched case-insensitively.
+    pub fn require_self<'a>(&'a self, product: Option<&str>, role: &'a str) -> Result<&'a str, Response> {
+        match self {
+            Self::Demo => Ok(role),
+            Self::Verified(id, _) if !id.service && id.role.eq_ignore_ascii_case(role)
+                && product.is_none_or(|p| p == id.product) => Ok(&id.role),
+            _ => Err(error(403, "identity: claim не соответствует цели")),
+        }
+    }
+
+    pub fn is_service(&self) -> bool {
+        matches!(self, Self::Verified(id, _) if id.service)
+    }
+
+    pub fn may_subscribe(&self, product: &str) -> bool {
+        match self {
+            Self::Demo => true,
+            Self::Verified(id, _) => id.service || id.role.eq_ignore_ascii_case("@LM") || product == id.product,
+        }
+    }
+
+    pub fn read_scope<'a>(&'a self, requested: Option<&'a str>) -> Result<Option<&'a str>, Response> {
+        let Self::Verified(id, access) = self else { return Ok(requested); };
+        if id.service || id.role.eq_ignore_ascii_case("@LM") { return Ok(requested); }
+        let product = requested.unwrap_or(&id.product);
+        if product != id.product {
+            access.can_read(&id.product, &id.role, product).map_err(|deny| error(403, &deny.reason))?;
+        }
+        Ok(Some(product))
+    }
+
+    pub fn reader(&self, addressee: String) -> Result<(String, String), Response> {
+        let Self::Verified(id, _) = self else { return Ok((addressee.clone(), addressee)); };
+        let (role, product) = match addressee.rsplit_once('@') {
+            Some((role, p)) if !role.is_empty() => (role, Some(p)),
+            _ => (addressee.as_str(), None),
+        };
+        if product.is_some_and(|p| p.trim().is_empty()) { return Err(error(400, "addressee: product не может быть пустым")); }
+        self.require_self(product, role)?;
+        Ok((id.role.clone(), format!("{}@{}", id.role, id.product)))
+    }
+
+    pub fn write_targets(&self, product: &str, to: &str) -> Result<String, Response> {
+        // A bare product is shorthand for ALL@product. Bare ALL is a broadcast
+        // within the verified sender's product, never a product called ALL.
+        let address = to.split('+').map(str::trim).filter(|v| !v.is_empty()).map(|token| {
+            if token.contains('@') || token.eq_ignore_ascii_case("ALL") { token.to_owned() }
+            else { format!("ALL@{}", token) }
+        }).collect::<Vec<_>>().join(" + ");
+        let targets = recipients(&address, product).map_err(|why| error(400, &why))?;
+        if let Self::Verified(id, access) = self {
+            // Validate and deduplicate the entire list before the first call.
+            // Do not open a storage session while waiting for the peer.
+            let started = Instant::now();
+            for (dest, role) in targets {
+                if started.elapsed() >= Duration::from_secs(10) { return Err(error(403, "access-control: сервис недоступен")); }
+                let target = if role == "ALL" { dest } else { format!("{}@{}", role, dest) };
+                access.can_write(&id.product, &id.role, &target).map_err(write_denied)?;
+            }
+        }
+        Ok(address)
+    }
+}

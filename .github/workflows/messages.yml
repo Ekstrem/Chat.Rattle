@@ -34,6 +34,7 @@ jobs:
           set -euo pipefail
           test -x "$(pg_config --bindir)/initdb"
           test -r /usr/include/postgresql/libpq-fe.h
+          test -r /usr/include/openssl/hmac.h
           mkdir -p rattle/rattle/build
           curl --proto '=https' -fsSL --retry 3 https://github.com/mquan1192/rattle-toolchain/releases/download/rattle-3237c1496/rattle -o rattle/rattle/build/rattle
           echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  rattle/rattle/build/rattle' | sha256sum -c -

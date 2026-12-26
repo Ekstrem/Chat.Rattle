@@ -24,5 +24,6 @@ cd "$work/dtf"
 python3 -B -m analyzers.structure "$root"
 "$bazel" build //src/Messages.Api:messages_api
 "$bazel" test --test_output=errors --nocache_test_results \
-  //src/Messages.Domain.Tests:domain_test //src/Messages.IntegrationTests:integration_test //src/Messages.Api:http_test
+  //src/Messages.Domain.Tests:domain_test //src/Messages.IntegrationTests:integration_test //src/Messages.Api:http_test \
+  //src/Messages.Api:jwt_test //src/Messages.Storage:access_test
 python3 -B -X utf8 "$root/tools/live.py" "$work/dtf/bazel-bin/src/Messages.Api/messages_api" --pg-bin "$(pg_config --bindir)"

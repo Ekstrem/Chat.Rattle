@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "messages_storage",
@@ -9,4 +9,13 @@ rattle_library(
         "//postgres:dtf_postgres", "//src/Messages.Domain:messages_domain",
     ],
     visibility = ["//src:__subpackages__"],
+)
+
+rattle_test(
+    name = "access_test",
+    crate = ":messages_storage",
+    cc_deps = [],
+    foreign_stack = 1048576,
+    proved = False,
+    size = "small",
 )

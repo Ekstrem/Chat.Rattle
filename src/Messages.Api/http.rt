@@ -3,7 +3,7 @@
 //! One HTTP/1.1 request per connection, for the isolated loopback stand only.
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,9 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const BAD: u16 = 400;
 
-pub struct Request {
+pub struct Request<P> {
+    /// Only the two public probes have no principal. The bearer never leaves the parser.
+    pub principal: Option<P>,
     pub method: String,
     pub path: String,
     pub query: BTreeMap<String, String>,
@@ -28,16 +30,16 @@ pub struct Response {
 
 enum Output { Json, Metrics, Head }
 
-pub fn serve(
+pub fn serve<P: 'static>(
     listener: TcpListener,
-    token: String,
-    handler: impl Fn(Request) -> Response + Send + Sync + 'static,
-    stream: impl Fn(Request, &mut TcpStream) -> io::Result<()> + Send + Sync + 'static,
+    identify: impl Fn(&str) -> Option<P> + Send + Sync + 'static,
+    handler: impl Fn(Request<P>) -> Response + Send + Sync + 'static,
+    stream: impl Fn(Request<P>, &mut TcpStream) -> io::Result<()> + Send + Sync + 'static,
 ) -> io::Result<()> {
-    if !listener.local_addr()?.ip().is_loopback() || !valid_token(&token) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "loopback listener and local bearer required"));
+    if !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "loopback listener required"));
     }
-    let shared = Arc::new((token, handler, stream));
+    let shared = Arc::new((identify, handler, stream));
     loop {
         let (mut socket, peer) = match listener.accept() {
             Ok(pair) => pair,
@@ -56,9 +58,9 @@ pub fn serve(
         let worker = Arc::clone(&shared);
         std::thread::Builder::new().spawn(move || {
             if socket.set_write_timeout(Some(Duration::from_secs(5))).is_err() { return; }
-            let (token, handler, stream) = &*worker;
+            let (identify, handler, stream) = &*worker;
             let input = TimedRead { socket: &socket, deadline: Instant::now() + Duration::from_secs(10) };
-            let (response, output) = match read_request(input, token) {
+            let (response, output) = match read_request(input, identify) {
                 Ok(req) if req.method == "GET" && req.path == "/notifications/stream" => {
                     let _ = stream(req, &mut socket);
                     return;
@@ -71,10 +73,27 @@ pub fn serve(
                     };
                     (handler(req), output)
                 }
-                Err(status) => (error(status), Output::Json),
+                Err(status) => {
+                    // Reject immediately, even when the caller has not sent the body yet.
+                    // Closing with unread POST data can turn a valid 401 into a TCP reset.
+                    if write_response(&mut socket, error(status), Output::Json).is_ok() {
+                        discard_in_flight(&socket);
+                    }
+                    return;
+                }
             };
             let _ = write_response(&mut socket, response, output);
         })?;
+    }
+}
+
+fn discard_in_flight(socket: &TcpStream) {
+    if socket.shutdown(Shutdown::Write).is_err() { return; }
+    let input = TimedRead { socket, deadline: Instant::now() + Duration::from_millis(250) };
+    let mut bounded = input.take(MAX_BODY as u64);
+    let mut scratch = [0; 4096];
+    while let Ok(n) = bounded.read(&mut scratch) {
+        if n == 0 { break; }
     }
 }
 
@@ -150,7 +169,7 @@ fn read_head(input: &mut impl BufRead) -> Result<String, u16> {
     }
 }
 
-fn read_request(source: impl Read, token: &str) -> Result<Request, u16> {
+fn read_request<P>(source: impl Read, identify: impl Fn(&str) -> Option<P>) -> Result<Request<P>, u16> {
     let mut input = BufReader::new(source);
     let head = read_head(&mut input)?;
     let mut lines = head.strip_suffix("\r\n\r\n").ok_or(BAD)?.split("\r\n");
@@ -178,13 +197,14 @@ fn read_request(source: impl Read, token: &str) -> Result<Request, u16> {
         || headers.contains_key("transfer-encoding") || headers.contains_key("trailer") {
         return Err(BAD);
     }
-    if !(method == "GET" && matches!(path, "/hc" | "/health")) {
-        let auth = headers.get("authorization").and_then(|v| v.split_once(' '));
-        if !matches!(auth, Some((scheme, value)) if scheme.eq_ignore_ascii_case("Bearer")
-            && valid_token(token) && value == token) {
-            return Err(401);
-        }
-    }
+    let principal = if method == "GET" && matches!(path, "/hc" | "/health") {
+        None
+    } else {
+        let (scheme, value) = headers.get("authorization").and_then(|v| v.split_once(' ')).ok_or(401u16)?;
+        let bearer = value.trim();
+        if !scheme.eq_ignore_ascii_case("Bearer") || !valid_token(bearer) { return Err(401); }
+        Some(identify(bearer).ok_or(401u16)?)
+    };
     if headers.contains_key("expect") { return Err(417); }
     if headers.contains_key("content-encoding")
         || (method == "POST" && !headers.get("content-type").is_some_and(|v| json_type(v))) {
@@ -205,6 +225,7 @@ fn read_request(source: impl Read, token: &str) -> Result<Request, u16> {
     let mut bytes = vec![0; len];
     input.read_exact(&mut bytes).map_err(read_error)?;
     Ok(Request {
+        principal,
         method: method.to_owned(),
         path: path.to_owned(),
         query,
@@ -273,9 +294,20 @@ fn write_response(out: &mut impl Write, response: Response, output: Output) -> i
 mod tests {
     use super::*;
 
-    fn parse(start: &str, rest: &str) -> Result<Request, u16> {
+    fn identify(value: &str) -> Option<u8> { (value == "test").then_some(7) }
+
+    fn parse(start: &str, rest: &str) -> Result<Request<u8>, u16> {
         let frame = format!("{start} HTTP/1.1\r\nHost: localhost:8080\r\n{rest}");
-        read_request(frame.as_bytes(), "test")
+        read_request(frame.as_bytes(), identify)
+    }
+
+    #[test]
+    fn deliver_only_the_verified_identity_to_handlers() {
+        let req = parse("GET /messages/recent", "X-Chat-Role: @LM\r\nAuthorization: bearer   test\r\n\r\n").unwrap();
+        assert_eq!(req.principal, Some(7));
+        assert_eq!(parse("GET /hc", "\r\n").unwrap().principal, None);
+        assert_eq!(parse("GET /metrics", "X-Chat-Role: @LM\r\nX-Chat-Product: Alpha\r\n\r\n").err(), Some(401));
+        assert_eq!(parse("GET /messages/inbox", "Authorization: Bearer test, test\r\n\r\n").err(), Some(401));
     }
 
     #[test]
@@ -315,7 +347,7 @@ mod tests {
             assert_eq!(parse("GET /hc", &format!("{bad}\r\n\r\n")).err(), Some(400));
         }
         for bad in ["GET /hc HTTP/1.1\nHost: x\n\n", "GET /hc HTTP/1.1\r\n\r\n", "GET /hc HTTP/1.0\r\nHost: x\r\n\r\n"] {
-            assert_eq!(read_request(bad.as_bytes(), "test").err(), Some(400));
+            assert_eq!(read_request(bad.as_bytes(), identify).err(), Some(400));
         }
     }
 
@@ -324,7 +356,7 @@ mod tests {
         assert_eq!(parse("GET /hc", &format!("X: {}\r\n\r\n", "x".repeat(MAX_HEAD))).err(), Some(431));
         assert_eq!(parse("GET /hc", &format!("Content-Length: {}\r\n\r\n", MAX_BODY + 1)).err(), Some(413));
         assert_eq!(parse("GET /hc", "Content-Length: 2\r\n\r\nx").err(), Some(400));
-        assert_eq!(read_request(&b"GET /hc HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n\xff"[..], "test").err(), Some(400));
+        assert_eq!(read_request(&b"GET /hc HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n\xff"[..], identify).err(), Some(400));
         for (fields, status) in [("Content-Type: text/plain", 415), ("Content-Length: 0", 415), ("Content-Type: application/json", 411)] {
             assert_eq!(parse("POST /", &format!("Authorization: Bearer test\r\n{fields}\r\n\r\n")).err(), Some(status));
         }

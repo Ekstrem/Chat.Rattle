@@ -1,21 +1,21 @@
-use super::{App, http::{Request, Response}};
+use super::{App, Request, http::Response};
 use dtf_seedworks::Guid;
 use dtf_serialization::{guid, json::{self, Json}};
 use messages_application::Failure;
-use messages_domain::{invalid_encoding, recipients};
+use messages_domain::invalid_encoding;
 use messages_internal_contracts::{Action, Change, Reply};
 use messages_storage::views;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-fn response(status: u16, data: Json) -> Response {
+pub(super) fn response(status: u16, data: Json) -> Response {
     match json::stringify(&data) {
         Ok(body) => Response { status, body, correlation: None },
         Err(_) => Response { status: 500, body: "{\"reasons\":[\"response limit\"]}".into(), correlation: None },
     }
 }
 
-fn error(status: u16, reason: &str) -> Response {
+pub(super) fn error(status: u16, reason: &str) -> Response {
     response(status, Json::Object(BTreeMap::from([("reasons".into(), Json::Array(vec![Json::String(reason.into())]))])))
 }
 
@@ -34,10 +34,14 @@ fn uuid(data: &Json) -> Result<Guid, Response> {
 }
 
 fn post(app: &App, request: &Request) -> Result<Response, Response> {
+    let principal = request.principal.as_ref().ok_or_else(|| error(401, "identity"))?;
     let path: Vec<_> = request.path.split('/').collect();
-    if !matches!(path.as_slice(), ["", "messages", "send"] | ["", "messages", _, "attachments" | "read"]) {
-        return Err(error(404, "route"));
-    }
+    let target = match path.as_slice() {
+        ["", "messages", "send"] => None,
+        ["", "messages", raw, operation @ ("attachments" | "read")] => Some((guid::parse(raw)
+            .ok_or_else(|| Response { status: 404, body: String::new(), correlation: None })?, *operation)),
+        _ => return Err(error(404, "route")),
+    };
     let Ok(Json::Object(body)) = json::parse(&request.body) else { return Err(error(400, "JSON: неверный запрос")); };
     let text = |name: &str| match body.get(name) {
         Some(Json::String(value)) => Ok(value.clone()),
@@ -46,13 +50,12 @@ fn post(app: &App, request: &Request) -> Result<Response, Response> {
     };
     let token = body.get("correlationToken").map(uuid).transpose()?.unwrap_or([0;16]);
     if token == [0;16] { return Err(reject("correlationToken: обязателен и не может быть пустым")); }
-    let action = match path.as_slice() {
-        ["", "messages", "send"] => {
+    let (subject, action) = match target {
+        None => {
             let content = text("text")?;
             if let Some(reason) = invalid_encoding(&content) { return Err(reject(reason)); }
             let product = text("product")?;
-            let to = text("to")?;
-            recipients(&to, &product).map_err(|why| error(400, &why))?;
+            let role = principal.require_self(Some(&product), &text("role")?)?.to_owned();
             let attachments = match body.get("attachments") {
                 None | Some(Json::Null) => Vec::new(),
                 Some(Json::Array(items)) => items.iter().map(uuid).collect::<Result<Vec<_>, _>>()?,
@@ -68,24 +71,20 @@ fn post(app: &App, request: &Request) -> Result<Response, Response> {
                 },
                 _ => return Err(error(400, "extendedFields: ожидается объект")),
             }
-            Action::Send { product, role: text("role")?, to, text: content, attachments, reply_to, extended_fields }
+            let to = principal.write_targets(&product, &text("to")?)?;
+            (role.clone(), Action::Send { product, role, to, text: content, attachments, reply_to, extended_fields })
         }
-        ["", "messages", raw, operation] => {
-            let id = guid::parse(raw).ok_or_else(|| error(404, "messageId"))?;
-            if *operation == "read" { Action::Read { id, addressee: text("addressee")? } }
-            else {
-                let attachment = body.get("attachmentId").map(uuid).transpose()?.unwrap_or([0;16]);
-                if attachment == [0;16] { return Err(reject("attachmentId: идентификатор вложения обязателен")); }
-                Action::Attach { id, role: text("role")?, attachment }
-            }
+        Some((id, "read")) => {
+            let (subject, addressee) = principal.reader(text("addressee")?)?;
+            (subject, Action::Read { id, addressee })
+        }
+        Some((id, "attachments")) => {
+            let role = principal.require_self(None, &text("role")?)?.to_owned();
+            let attachment = body.get("attachmentId").map(uuid).transpose()?.unwrap_or([0;16]);
+            if attachment == [0;16] { return Err(reject("attachmentId: идентификатор вложения обязателен")); }
+            (role.clone(), Action::Attach { id, role, attachment })
         }
         _ => return Err(error(404, "route")),
-    };
-    // Isolated local service principal only. Do not mount this binding on a
-    // public interface: a protected user endpoint requires verified role claims.
-    let subject = match &action {
-        Action::Send {role, ..} | Action::Attach {role, ..} => role.clone(),
-        Action::Read {addressee, ..} => addressee.clone(),
     };
     if subject.chars().count() > 256 || subject.contains('\0') { return Err(reject("subject: неверное значение")); }
     Ok(match app.commands.execute(Change { token, subject, action }) {
@@ -105,6 +104,12 @@ fn get(app: &App, req: &Request) -> Result<Response, Response> {
     let limit = |default| i32::try_from(number("limit")?.unwrap_or(default)).map_err(|_| error(400,"limit"));
     match req.path.as_str() {
         "/hc" => return Ok(response(200, Json::String("ok".into()))),
+        "/health" => {
+            let mut db = app.stores.reader().map_err(|_| error(503,"Хранилище недоступно"))?;
+            db.query("SELECT 1", &[]).map_err(|_| error(503,"Хранилище недоступно"))?;
+            return Ok(response(200, Json::Object(BTreeMap::from([("status".into(), Json::String("ok".into()))]))));
+        }
+        _ if req.principal.is_none() => return Err(error(401, "identity")),
         "/metrics" => return Ok(Response { status: 200, correlation: None, body: format!(concat!(
             "# TYPE chat_service_info gauge\nchat_service_info{{otel_scope_name=\"Chat.Service\",service=\"chat-messages\",service_name=\"chat-messages\"}} 1\n",
             "# TYPE chat_sse_events_sent_total counter\nchat_sse_events_sent_total{{event_type=\"chat.message-addressed.v1\",otel_scope_name=\"Chat.Sse\"}} {}\n",
@@ -112,13 +117,24 @@ fn get(app: &App, req: &Request) -> Result<Response, Response> {
             app.commands.decisions.load(Ordering::Relaxed), app.commands.recovery_required.load(Ordering::Relaxed)) }),
         _ => (),
     }
+    let principal = req.principal.as_ref().ok_or_else(|| error(401, "identity"))?;
+    let scope = match req.path.as_str() {
+        "/messages/inbox" | "/messages/read-cursor" => {
+            let role = required("role")?;
+            let product = required("product")?;
+            if req.path == "/messages/inbox" || !principal.is_service() { principal.require_self(Some(product), role)?; }
+            None
+        }
+        "/messages/recent" | "/messages/search" => principal.read_scope(param("product"))?,
+        "/messages/last-timestamp" => None,
+        _ => return Err(error(404,"route")),
+    };
     let mut db = app.stores.reader().map_err(|_| error(503,"Хранилище недоступно"))?;
     let answer = match req.path.as_str() {
-        "/health" => db.query("SELECT 1", &[]).map(|_| Json::Object(BTreeMap::from([("status".into(),Json::String("ok".into()))]))),
         "/messages/inbox" => views::inbox(&mut db, required("role")?, required("product")?),
         "/messages/read-cursor" => views::read_cursor(&mut db, required("role")?, required("product")?),
-        "/messages/recent" => views::recent(&mut db, param("product"), number("since")?.unwrap_or(0), limit(200)?),
-        "/messages/search" => views::search(&mut db, param("product"), param("text"), param("from"), param("to"), number("timestamp")?, limit(100)?),
+        "/messages/recent" => views::recent(&mut db, scope, number("since")?.unwrap_or(0), limit(200)?),
+        "/messages/search" => views::search(&mut db, scope, param("text"), param("from"), param("to"), number("timestamp")?, limit(100)?),
         "/messages/last-timestamp" => views::last_timestamp(&mut db),
         _ => return Err(error(404,"route")),
     };

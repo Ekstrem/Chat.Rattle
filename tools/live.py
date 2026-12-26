@@ -110,11 +110,18 @@ class Stand:
             assert p.returncode == 0
 
     @contextlib.contextmanager
-    def api(self):
+    def api(self, secure=None):
         self.http = available_port()
         env = dict(self.env, MESSAGES_HTTP_PORT=str(self.http), MESSAGES_PG_PORT=str(self.port),
-                   MESSAGES_LOCAL_TOKEN=self.token, PGPASSWORD=self.password)
-        p = subprocess.Popen([self.exe, '--local-budget'], env=env, stdin=subprocess.DEVNULL)
+                   PGPASSWORD=self.password)
+        if secure is None:
+            env['MESSAGES_LOCAL_TOKEN'] = self.token
+            profile = '--local-budget'
+        else:
+            assert set(secure) == {'MESSAGES_JWT_KEY', 'MESSAGES_ACCESS_PORT', 'MESSAGES_ACCESS_TOKEN'}
+            env.update(secure)
+            profile = '--secure-budget'
+        p = subprocess.Popen([self.exe, profile], env=env, stdin=subprocess.DEVNULL)
         try:
             def ready():
                 if p.poll() is not None:
@@ -134,6 +141,11 @@ class Stand:
         supplied = dict(headers or {})
         if auth:
             supplied['Authorization'] = 'Bearer ' + self.token
+        actual, response, data = self.exchange(path, body, supplied)
+        assert actual == status, (path, status, actual)
+        return (response, data) if raw else (json.loads(data) if data else None)
+
+    def exchange(self, path, body, supplied):
         if body is not None:
             supplied['Content-Type'] = 'application/json; charset=utf-8'
             body = json.dumps(body, ensure_ascii=False).encode()
@@ -141,9 +153,7 @@ class Stand:
         try:
             conn.request('POST' if body else 'GET', path, body, supplied)
             reply = conn.getresponse()
-            data = reply.read().decode()
-            assert reply.status == status, (path, status, reply.status, data[:256])
-            return (reply.headers, data) if raw else (json.loads(data) if data else None)
+            return reply.status, reply.headers, reply.read().decode()
         finally:
             conn.close()
 
@@ -209,6 +219,7 @@ def exercise(s):
             assert page['readUpTo'] == s.call('/messages/last-timestamp')
             assert s.call(SEND, msg) == answer and count(EVENTS) == 1
             s.call(SEND, dict(msg, role='@Other'), status=409)
+            s.call(SEND, dict(msg, product='Beta'), status=409)
             assert s.call('/messages/recent?product=Beta')['messages'] == []
             print('PASS send → inbox, sender/recipient scope, cursor, original watermark, retry', flush=True)
             pointers = json.loads(s.sql(f'SELECT json_agg("Payload" ORDER BY "Sequence") FROM {JOURNAL}'))
@@ -272,10 +283,11 @@ def exercise(s):
 
 
 def demo(s):
-    """The interactive client keeps its bearer in memory; no credentials on stdout."""
-    with s.api():
-        print('Отправитель @BE (Alpha), адресат @QA (Beta). Текст → POST /messages/send.')
-        print('Команды: /inbox, /cursor, /recent, /search, /exit. Кластер временный.')
+    """Two independent agents and a disposable loopback policy fixture."""
+    from protected import demo_session
+    with demo_session(s) as (request, set_grant):
+        print('JWT · Отправитель @BE (Alpha), адресат @QA (Beta). Текст → POST /messages/send.')
+        print('Команды: /inbox, /cursor, /recent, /search, /deny, /allow, /exit. Кластер временный.')
         while True:
             try:
                 text = input('Messages> ')
@@ -283,22 +295,25 @@ def demo(s):
                 return
             if text == '/exit':
                 return
+            if text in ('/deny', '/allow'):
+                set_grant(text == '/allow')
+                print('Тестовый AccessControl: отправка ' + ('разрешена.' if text == '/allow' else 'запрещена.'))
+                continue
             routes = {'/inbox': INBOX, '/cursor': CURSOR, '/recent': '/messages/recent', '/search': '/messages/search'}
             if text in routes:
-                result = s.call(routes[text])
+                status, result = request(routes[text], reader=text in ('/inbox', '/cursor'))
             elif text.startswith('/'):
                 print('Неизвестная команда. Для выхода: /exit')
                 continue
             else:
                 payload = dict(product='Alpha', role='@BE', to='@QA@Beta', text=text, correlationToken=guid())
-                try:
-                    result = s.call(SEND, payload)
-                except AssertionError as refusal:
-                    print(refusal)
-                    continue
+                status, result = request(SEND, payload)
+            if status == 200 and text not in routes:
                 print('HTTP 200. Жду доступности сообщения в проекции…')
-                wait_for(lambda: any(m['messageId'] == result['messageId'] for m in s.call('/messages/recent')['messages']),
+                wait_for(lambda: any(m['messageId'] == result['messageId'] for m in request('/messages/recent')[1]['messages']),
                          'demo projection')
+            else:
+                print(f'HTTP {status}')
             print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -312,13 +327,16 @@ def main():
     args = cli.parse_args()
     tmp = Path(__file__).resolve().parents[1] / '.tools'
     tmp.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='cluster-', dir=tmp) as folder:
-        stand = Stand(args.binary.resolve(strict=True), args.pg_bin.resolve(strict=True), Path(folder))
-        with stand.cluster():
-            if args.demo:
-                demo(stand)
-            else:
-                exercise(stand)
+    if args.demo:
+        suites = [demo]
+    else:
+        from protected import exercise_secure
+        suites = [exercise, exercise_secure]
+    for suite in suites:
+        with tempfile.TemporaryDirectory(prefix='cluster-', dir=tmp) as folder:
+            stand = Stand(args.binary.resolve(strict=True), args.pg_bin.resolve(strict=True), Path(folder))
+            with stand.cluster():
+                suite(stand)
 
 
 if __name__ == '__main__':

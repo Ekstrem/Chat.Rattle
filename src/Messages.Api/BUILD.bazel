@@ -1,4 +1,29 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "hs256_adapter",
+    srcs = ["jwt.c"],
+    copts = ["-Wall", "-Wextra", "-Werror"],
+    linkopts = ["-lcrypto"],
+)
+
+rattle_library(
+    name = "messages_jwt",
+    root = "jwt.rt",
+    srcs = ["jwt.rt"],
+    deps = ["@rattle//library/std", "//serialization:dtf_serialization"],
+    cc_deps = [":hs256_adapter"],
+)
+
+rattle_test(
+    name = "jwt_test",
+    crate = ":messages_jwt",
+    cc_deps = [],
+    foreign_stack = 1048576,
+    proved = False,
+    size = "small",
+)
 
 rattle_library(
     name = "messages_http",
@@ -17,9 +42,9 @@ rattle_test(
 rattle_binary(
     name = "messages_api",
     root = "main.rt",
-    srcs = ["main.rt", "routes.rt", "stream.rt"],
+    srcs = ["main.rt", "auth.rt", "routes.rt", "stream.rt"],
     deps = [
-        "@rattle//library/std", ":messages_http", "//seedworks:dtf_seedworks", "//eventbus:dtf_eventbus",
+        "@rattle//library/std", ":messages_http", ":messages_jwt", "//seedworks:dtf_seedworks", "//eventbus:dtf_eventbus",
         "//serialization:dtf_serialization", "//postgres:dtf_postgres",
         "//src/Messages.Domain:messages_domain", "//src/Messages.Application:messages_application",
         "//src/Messages.InternalContracts:messages_internal_contracts", "//src/Messages.Storage:messages_storage",
