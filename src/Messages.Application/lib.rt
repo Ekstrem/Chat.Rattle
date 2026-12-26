@@ -46,11 +46,26 @@ impl<B: Backend> Commands<B> {
             Action::Send { product, .. } => Some(product.clone()),
             _ => None,
         };
+        // A verified read persists the role in Rust/Rattle, while the CLR
+        // writer stores the supplied address. Check the actual receipt at this
+        // version before accepting either spelling of the same identity.
+        let reader = match &change.action {
+            Action::Read { addressee, .. } if subject != *addressee => Some(addressee.clone()),
+            _ => None,
+        };
         let replay = |repo: &mut B::Events| -> Result<Option<Reply>, Failure> {
             let hit = repo.by_correlation(token, &ct).map_err(|_| Failure::Storage)?;
             let Some(state) = hit else { return Ok(None); };
-            if state.command().name != name || state.command().subject != subject ||
-                target.is_some_and(|id| id != state.key().id) { return Err(Failure::Conflict); }
+            if state.command().name != name || target.is_some_and(|id| id != state.key().id) { return Err(Failure::Conflict); }
+            if let Some(address) = &reader {
+                let stored = &state.command().subject;
+                if stored != &subject && stored != address { return Err(Failure::Conflict); }
+                let Some(Some(MessageValue::ReadReceipts(receipts))) = state.values().get("ReadReceipts") else {
+                    return Err(Failure::Conflict);
+                };
+                if !receipts.iter().any(|r| r.moment == state.key().version && r.role == subject
+                    && format!("{}@{}", r.role, r.product) == *address) { return Err(Failure::Conflict); }
+            } else if state.command().subject != subject { return Err(Failure::Conflict); }
             if let Some(expected) = &sender {
                 if !matches!(state.values().get("Root"), Some(Some(MessageValue::Root { product, .. })) if product == expected) {
                     return Err(Failure::Conflict);

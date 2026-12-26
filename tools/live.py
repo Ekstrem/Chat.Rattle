@@ -281,6 +281,34 @@ def exercise(s):
         assert s.call(SEND, lost) == hit and count(EVENTS) == 6
         print('PASS journal outage after event commit: read back token, repair in process, no second send', flush=True)
 
+    # Emulate an offline import into our fixture only. interop.py separately
+    # copies unmodified rows from real .NET and Rust writers on a new cluster.
+    s.sql(f'''UPDATE {EVENTS} SET "BoundedContext"='IMessages' WHERE "Id"='{mid}';
+              TRUNCATE {VIEWS}, "ReadModel"."inbox", {JOURNAL}''')
+    history = s.sql(f'''SELECT jsonb_agg(e ORDER BY "Version") FROM {EVENTS} e WHERE "Id"='{mid}' ''')
+    with s.api():
+        assert s.call(search) == [view] and s.call(SEND, msg) == answer
+        assert count(JOURNAL) == 4 and count(EVENTS) == 6
+        a = dict(role='@BE', correlationToken=guid(), attachmentId=guid())
+        path = f'/messages/{mid}/attachments'
+        assert s.call(path, a) == s.call(path, a)
+        wait_for(lambda: s.call(search)[0]['attachments'] == [aid, a['attachmentId']], 'imported stream append')
+        other = s.call(SEND, dict(msg, to='@New', correlationToken=guid()))['messageId']
+        assert s.sql(f'''SELECT "BoundedContext" FROM {EVENTS} WHERE "Id"='{other}' ''') == 'Chat'
+        assert s.sql(f'''SELECT count(*) FROM {EVENTS} WHERE "Id"='{mid}' AND "BoundedContext"='IMessages' ''') == '5'
+        assert history == s.sql(f'''SELECT jsonb_agg(e ORDER BY "Version") FROM {EVENTS} e
+                                    WHERE "Id"='{mid}' AND "CorrelationToken"<>'{a['correlationToken']}' ''')
+    with s.api():
+        assert count(EVENTS) == 8 and count(JOURNAL) == 5
+        assert s.call(search)[0]['attachments'] == [aid, a['attachmentId']]
+        assert s.call(path, a)['messageId'] == mid and count(EVENTS) == 8
+    print('PASS CLR IMessages + Chat streams: replay, append, restart, no rewrite of historical records', flush=True)
+    s.sql(f'''UPDATE {EVENTS} SET "BoundedContext"='Unrelated' WHERE "Id"='{other}' ''')
+    env = dict(s.env, MESSAGES_PG_PORT=str(s.port), MESSAGES_LOCAL_TOKEN=s.token, PGPASSWORD=s.password)
+    refused = subprocess.run([s.exe, '--local-budget'], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    assert refused.returncode == 1 and not refused.stdout and b'startup replay failed' in refused.stderr
+    print('PASS unrelated context still rejected during startup replay', flush=True)
+
 
 def demo(s):
     """Two independent agents and a disposable loopback policy fixture."""

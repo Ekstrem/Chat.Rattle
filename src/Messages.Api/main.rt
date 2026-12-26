@@ -46,7 +46,7 @@ fn run() -> Result<(), &'static str> {
     let port = std::env::var("MESSAGES_HTTP_PORT").unwrap_or_else(|_| "0".into()).parse::<u16>().map_err(|_| "HTTP port")?;
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "bind")?;
     let dsn = format!("host=127.0.0.1 hostaddr=127.0.0.1 port={} dbname=messages_sandbox user=messages_app connect_timeout=3 options='-c statement_timeout=15000 -c lock_timeout=12000'", pg);
-    let stores = Stores::new(dsn);
+    let mut stores = Stores::new(dsn);
     stores.migrate().map_err(|_| "schema initialization failed")?;
     let replayed = stores.recover().map_err(|_| "startup replay failed")?;
     let recovery = Arc::new(AtomicUsize::new(0));

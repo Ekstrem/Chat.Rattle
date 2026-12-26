@@ -1,0 +1,46 @@
+//! The CLR writer persists the interface name IMessages, not the VO registry
+//! name Chat. This is a local storage alias, not a generic context bypass.
+use dtf_postgres::{Client, Error};
+
+pub(super) fn schema(db: &mut Client) -> Result<&'static str, Error> {
+    // Install this adapter only for an offline import, before opening the queue.
+    let found = db.query(r#"SELECT 1 FROM "Commands"."DomainEvents"
+        WHERE "BoundedContext" = 'IMessages' LIMIT 1"#, &[])?;
+    if found.len() == 0 { return Ok("Commands"); }
+    // All reads (correlation, stream, rebuild and CAS head) must see the same
+    // context. Unknown names pass through unchanged so the library rejects them.
+    db.query(r#"DO $migration$
+    BEGIN
+        PERFORM pg_advisory_xact_lock(hashtext('MessagesCompat.migration'));
+        CREATE SCHEMA IF NOT EXISTS "MessagesCompat";
+        CREATE OR REPLACE VIEW "MessagesCompat"."DomainEvents" WITH (security_invoker = true) AS
+            SELECT "Id", "Version", "CorrelationToken",
+                CASE WHEN "BoundedContext" = 'IMessages' THEN 'Chat' ELSE "BoundedContext" END AS "BoundedContext",
+                "CommandName", "SubjectName", "ChangedValueObjectsJson", "Result", "CreatedAt"
+            FROM "Commands"."DomainEvents";
+
+        -- Called inside the library's compare-and-append transaction, after its
+        -- stream lock and version check. Retain the original stream's spelling.
+        CREATE OR REPLACE FUNCTION "MessagesCompat".append_event() RETURNS trigger
+        LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $append$
+        DECLARE stored_context text;
+        BEGIN
+            SELECT "BoundedContext" INTO stored_context FROM "Commands"."DomainEvents"
+                WHERE "Id" = NEW."Id" ORDER BY "Version" DESC LIMIT 1;
+            IF NEW."BoundedContext" IS DISTINCT FROM 'Chat' OR stored_context NOT IN ('Chat', 'IMessages') THEN
+                RAISE EXCEPTION 'Unexpected Messages context';
+            END IF;
+            INSERT INTO "Commands"."DomainEvents" ("Id", "Version", "CorrelationToken", "BoundedContext",
+                "CommandName", "SubjectName", "ChangedValueObjectsJson", "Result", "CreatedAt")
+            VALUES (NEW."Id", NEW."Version", NEW."CorrelationToken", coalesce(stored_context, 'Chat'),
+                NEW."CommandName", NEW."SubjectName", NEW."ChangedValueObjectsJson", NEW."Result", NEW."CreatedAt")
+            RETURNING "ChangedValueObjectsJson" INTO NEW."ChangedValueObjectsJson";
+            RETURN NEW;
+        END;
+        $append$;
+        CREATE OR REPLACE TRIGGER append_event INSTEAD OF INSERT ON "MessagesCompat"."DomainEvents"
+            FOR EACH ROW EXECUTE FUNCTION "MessagesCompat".append_event();
+    END;
+    $migration$"#, &[])?;
+    Ok("MessagesCompat")
+}

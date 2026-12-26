@@ -5,6 +5,7 @@
 pub mod views;
 pub mod notifications;
 pub mod access;
+mod imported;
 
 use dtf_postgres::{Client, Error};
 use dtf_postgres::event::{Entry, EventLog, FullEventStore};
@@ -17,24 +18,25 @@ pub type Events = FullEventStore<Serializer<MessageCodec>>;
 type Message = Model<MessageValue>;
 
 #[derive(Clone)]
-pub struct Stores { dsn: String }
+pub struct Stores { dsn: String, event_schema: &'static str }
 
 impl Stores {
-    pub fn new(dsn: String) -> Self { Self { dsn } }
+    pub fn new(dsn: String) -> Self { Self { dsn, event_schema: "Commands" } }
 
     pub fn reader(&self) -> Result<Client, Error> { Client::connect(&self.dsn) }
 
     pub fn events(&self) -> Result<Events, Error> {
-        Ok(FullEventStore::new(EventLog::new(Client::connect(&self.dsn)?, "Commands")?, serializer()))
+        Ok(FullEventStore::new(EventLog::new(Client::connect(&self.dsn)?, self.event_schema)?, serializer()))
     }
 
-    pub fn migrate(&self) -> Result<(), Error> {
-        self.events()?.log().migrate()?;
+    pub fn migrate(&mut self) -> Result<(), Error> {
+        EventLog::new(self.reader()?, "Commands")?.migrate()?;
         let mut read = self.reader()?;
         // The generic library permits non-unique correlation tokens. Messages
         // requires a single committed owner, including races on distinct IDs.
         read.query(r#"CREATE UNIQUE INDEX IF NOT EXISTS "UX_Messages_CorrelationToken"
             ON "Commands"."DomainEvents" ("CorrelationToken")"#, &[])?;
+        self.event_schema = imported::schema(&mut read)?;
         views::migrate(&mut read)?;
         notifications::migrate(&mut read)
     }
